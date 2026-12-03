@@ -565,12 +565,10 @@ export function AddProviderInstanceDialog({
                   onValueChange={selectDriver}
                   aria-labelledby="add-instance-driver-label"
                 />
-                {isManagedDriverAllowed(managedPolicy, "codex") &&
-                !managedInstanceLocks(
-                  managedPolicy,
-                  ProviderDriverKind.make("codex"),
-                  m,
-                )?.configKeys.has("setupMode") ? (
+                {isManagedDriverAllowed(managedPolicy, DEFAULT_DRIVER_KIND) &&
+                !managedInstanceLocks(managedPolicy, DEFAULT_DRIVER_KIND, m)?.configKeys.has(
+                  "setupMode",
+                ) ? (
                   <ChatGptConnectionButton
                     size="sm"
                     disabled={!canManageProviders || isSaving}
