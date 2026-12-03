@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { SnapShotSource } from "./chatAttachment.ts";
 
 import { AssistantCitation } from "./assistantCitations.ts";
+import { AgentTeamProfileId } from "./agentTeam.ts";
 import {
   EnvironmentId,
   ForwardCompatibleArray,
@@ -319,6 +320,7 @@ export type GuestMessageAttribution = typeof GuestMessageAttribution.Type;
 export const OrchestrationMessageContext = Schema.Struct({
   version: Schema.Literal(1),
   guest: Schema.optional(GuestMessageAttribution),
+  agentTeamProfileId: Schema.optional(AgentTeamProfileId),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

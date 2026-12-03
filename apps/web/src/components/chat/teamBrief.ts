@@ -1,4 +1,4 @@
-import type { AgentTeamProfile } from "@t3tools/contracts";
+import { AgentTeamProfileId, type AgentTeamProfile } from "@t3tools/contracts";
 
 const TEAM_TASK_BRIEF = [
   "[T3 Team]",
@@ -11,21 +11,38 @@ const TEAM_TASK_BRIEF = [
 
 const PROFILE_LINE = "Saved team configuration: ";
 
-function teamBriefLength(prompt: string): number {
-  if (prompt === TEAM_TASK_BRIEF) return TEAM_TASK_BRIEF.length;
-  if (prompt.startsWith(TEAM_TASK_BRIEF + "\n\n")) return TEAM_TASK_BRIEF.length + 2;
+function readNamedTeamBrief(prompt: string) {
   const namedPrefix = TEAM_TASK_BRIEF + "\n" + PROFILE_LINE;
-  if (!prompt.startsWith(namedPrefix)) return 0;
+  if (!prompt.startsWith(namedPrefix)) return undefined;
   const end = prompt.indexOf("\n", namedPrefix.length);
-  if (end !== -1 && !prompt.startsWith("\n\n", end)) return 0;
+  if (end !== -1 && !prompt.startsWith("\n\n", end)) return undefined;
   try {
     const profile: unknown = JSON.parse(
       prompt.slice(namedPrefix.length, end === -1 ? undefined : end),
     );
-    if (typeof profile !== "object" || profile === null || !("workerTargets" in profile)) return 0;
-    return end === -1 ? prompt.length : end + 2;
+    if (typeof profile !== "object" || profile === null || !("workerTargets" in profile)) {
+      return undefined;
+    }
+    return { profile, length: end === -1 ? prompt.length : end + 2 };
   } catch {
-    return 0;
+    return undefined;
+  }
+}
+
+function teamBriefLength(prompt: string): number {
+  if (prompt === TEAM_TASK_BRIEF) return TEAM_TASK_BRIEF.length;
+  if (prompt.startsWith(TEAM_TASK_BRIEF + "\n\n")) return TEAM_TASK_BRIEF.length + 2;
+  return readNamedTeamBrief(prompt)?.length ?? 0;
+}
+
+export function namedTeamProfileId(prompt: string): AgentTeamProfileId | undefined {
+  const profile = readNamedTeamBrief(prompt)?.profile;
+  if (!profile || !("profileId" in profile) || typeof profile.profileId !== "string")
+    return undefined;
+  try {
+    return AgentTeamProfileId.make(profile.profileId);
+  } catch {
+    return undefined;
   }
 }
 
@@ -39,14 +56,18 @@ export function toggleTeamTaskBrief(prompt: string): string {
   return prompt.length === 0 ? TEAM_TASK_BRIEF : TEAM_TASK_BRIEF + "\n\n" + prompt;
 }
 
-/** The brief is advisory until delegation is bound to a structured team run. */
-export function applyNamedTeamTaskBrief(prompt: string, profile: AgentTeamProfile): string {
+export function applyNamedTeamTaskBrief(
+  prompt: string,
+  profileId: AgentTeamProfileId,
+  profile: AgentTeamProfile,
+): string {
   const workerTargets = profile.workers.map(({ instanceId, model, options }) => ({
     providerInstanceId: instanceId,
     model,
     ...(options ? { options } : {}),
   }));
   const body = JSON.stringify({
+    profileId,
     name: profile.name,
     workerTargets,
     maxParallelWorkers: profile.maxParallelWorkers,

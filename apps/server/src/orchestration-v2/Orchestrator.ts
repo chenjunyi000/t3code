@@ -59,6 +59,8 @@ import {
   type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2ModelSwitch,
   type OrchestrationV2Run,
+  type AgentTeamRunSnapshot,
+  isAgentTeamWorkerAllowed,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
@@ -7656,10 +7658,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    request: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    inheritedTeam?: AgentTeamRunSnapshot,
   ) {
+    const teamId =
+      request.guestMessageId === undefined ? request.context?.agentTeamProfileId : undefined;
+    const teamProfile =
+      teamId === undefined
+        ? undefined
+        : (yield* serverSettings.getSettings.pipe(Effect.orDie)).agentTeamProfiles[teamId];
+    if (teamId !== undefined && teamProfile === undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: request.commandId,
+        commandType: request.type,
+        cause: "This agent team profile no longer exists. Choose another team before sending.",
+      });
+    }
+    const selectedTeam =
+      teamId !== undefined && teamProfile !== undefined
+        ? { profileId: teamId, profile: teamProfile }
+        : undefined;
+    const command =
+      selectedTeam === undefined
+        ? request
+        : { ...request, modelSelection: selectedTeam.profile.lead };
     yield* ensureWithinTurnInputLimit(command, command.text);
     // Every run is read, but attempts, nodes, messages, provider turns and prompts only for the
     // live, latest and named runs. An idle compaction reads in full:
@@ -7720,6 +7744,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       return;
     }
+    const continuedTeamRunId =
+      command.delegatedCompletion?.parentRunId ??
+      command.restartContinuationOfRunId ??
+      command.manualContinuationOfRunId ??
+      command.usageLimitContinuationOfRunId;
+    const childTeam =
+      inheritedTeam ??
+      (projection.thread.lineage.relationshipToParent === "subagent"
+        ? latestExecutedRun(projection.runs)?.agentTeam
+        : undefined);
+    if (selectedTeam !== undefined && childTeam !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Choose an agent team on its lead thread, not on a worker thread.",
+      });
+    }
+    const agentTeam =
+      selectedTeam ??
+      childTeam ??
+      (continuedTeamRunId === undefined
+        ? undefined
+        : projection.runs.find((run) => run.id === continuedTeamRunId)?.agentTeam);
     const activeProviderInstanceId = projection.providerThreads.find(
       (candidate) => candidate.id === projection.thread.activeProviderThreadId,
     )?.providerInstanceId;
@@ -8009,6 +8056,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       goalCommand === null
         ? resolveMessageDispatch(projection, command)
         : resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent);
+    if (
+      selectedTeam !== undefined &&
+      (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
+    ) {
+      dispatchMode = { type: "queue_after_active" };
+    }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);
@@ -8368,6 +8421,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let steerWhenReadyRunId: RunId | undefined;
     if (dispatchMode.type === "steer_active") {
       const targetRunId = dispatchMode.targetRunId;
+      if (
+        agentTeam !== undefined &&
+        projection.runs.find((run) => run.id === targetRunId)?.agentTeam !== agentTeam
+      ) {
+        dispatchMode = { type: "queue_after_active" };
+      }
+    }
+    if (dispatchMode.type === "steer_active") {
+      const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);
       if (
         (target?.status === "preparing" ||
@@ -8499,6 +8561,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !isBufferedProviderNotification(incomingMessage)
     ) {
       modelSelection = queueTailModelSelection(projection);
+    }
+    if (childTeam !== undefined && !isAgentTeamWorkerAllowed(childTeam, modelSelection)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The worker provider instance and model must be listed in its agent team.",
+      });
     }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
     // Client messages resume held queues; server continuations and scheduled tasks do not.
@@ -8669,6 +8738,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
+        ...(agentTeam === undefined ? {} : { agentTeam }),
         providerThreadId: queuedProviderThread.id,
         userMessageId: command.messageId,
         rootNodeId,
@@ -9116,6 +9186,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
+        ...(agentTeam === undefined ? {} : { agentTeam }),
         providerThreadId,
         userMessageId: command.messageId,
         rootNodeId,
@@ -10498,6 +10569,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Parent run ${command.parentRunId} is stopping.`,
         });
       }
+      if (
+        parentRun.agentTeam &&
+        !isAgentTeamWorkerAllowed(parentRun.agentTeam, command.modelSelection)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The worker provider instance and model must be listed in this run's agent team.",
+        });
+      }
       const parentNode = parentProjection.nodes.find(
         (candidate) => candidate.id === command.parentNodeId,
       );
@@ -10682,7 +10763,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
       } satisfies Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
-      yield* dispatchMessage(childMessageCommand, events, effects);
+      yield* dispatchMessage(childMessageCommand, events, effects, parentRun.agentTeam);
 
       const childProjection = yield* getProjectionWithPendingEvents(childThreadId, events);
       const childRun = childProjection.runs[0];
@@ -11147,6 +11228,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Parent run ${command.parentRunId} is not active.`,
+      });
+    }
+    if (parentRun.agentTeam !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Workers in a named agent team must run in the team's environment.",
       });
     }
     if (yield* stopReachedRun(command, command.parentThreadId, parentRun.id)) {

@@ -31,3 +31,19 @@ export const AgentTeamProfile = Schema.Struct({
   ),
 });
 export type AgentTeamProfile = typeof AgentTeamProfile.Type;
+
+/** An immutable copy taken when a team task is accepted. */
+export const AgentTeamRunSnapshot = Schema.Struct({
+  profileId: AgentTeamProfileId,
+  profile: AgentTeamProfile,
+});
+export type AgentTeamRunSnapshot = typeof AgentTeamRunSnapshot.Type;
+
+export function isAgentTeamWorkerAllowed(
+  snapshot: AgentTeamRunSnapshot,
+  target: Pick<ModelSelection, "instanceId" | "model">,
+): boolean {
+  return snapshot.profile.workers.some(
+    (worker) => worker.instanceId === target.instanceId && worker.model === target.model,
+  );
+}

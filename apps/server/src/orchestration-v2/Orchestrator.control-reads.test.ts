@@ -2,6 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { assert, it } from "@effect/vitest";
 import {
+  AgentTeamProfileId,
   CommandId,
   MessageId,
   EventId,
@@ -43,6 +44,7 @@ import {
   orchestrationCommandsTotal,
 } from "../observability/Metrics.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
@@ -91,6 +93,80 @@ const makeTestLayer = (
     ),
   );
 const layerTest = makeTestLayer();
+
+it.effect("binds named team delegation to the run's stored roster", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const profileId = AgentTeamProfileId.make("team_review");
+    const profile = { name: "Review team", lead: modelSelection, workers: [modelSelection] };
+    yield* settings.updateSettings({ agentTeamProfiles: { [profileId]: profile } });
+    const threadId = ThreadId.make("thread:team-roster");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-team-roster"),
+      threadId,
+      projectId: ProjectId.make("project:team-roster"),
+      title: "Parent",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-team-roster"),
+      threadId,
+      messageId: MessageId.make("message:team-roster"),
+      text: "Review the project.",
+      context: { version: 1, records: [], agentTeamProfileId: profileId },
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const parentRun = (yield* projections.getThreadProjection(threadId)).runs[0]!;
+    assert.deepEqual(parentRun.agentTeam, { profileId, profile });
+    const newModel = { ...modelSelection, model: "another-model" };
+    yield* settings.updateSettings({
+      agentTeamProfiles: { [profileId]: { ...profile, workers: [newModel] } },
+    });
+
+    const delegate = {
+      type: "delegated_task.request",
+      parentThreadId: threadId,
+      parentRunId: parentRun.id,
+      parentNodeId: parentRun.rootNodeId!,
+      task: "Review the changes.",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdBy: "agent",
+      creationSource: "mcp",
+    } as const;
+    const rejected = yield* orchestrator
+      .dispatch({
+        ...delegate,
+        commandId: CommandId.make("delegate-updated-team-roster"),
+        modelSelection: newModel,
+      })
+      .pipe(Effect.result);
+    assert.isTrue(Result.isFailure(rejected));
+    assert.isEmpty((yield* projections.getThreadProjection(threadId)).subagents);
+
+    yield* orchestrator.dispatch({
+      ...delegate,
+      commandId: CommandId.make("delegate-original-team-roster"),
+      modelSelection,
+    });
+    const childId = (yield* projections.getThreadProjection(threadId)).subagents[0]!.childThreadId!;
+    const childRun = (yield* projections.getThreadProjection(childId)).runs[0]!;
+    assert.deepEqual(childRun.agentTeam, { profileId, profile });
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect.each(
   (["provider.switch", "thread.model-selection.set"] as const).flatMap((type) =>

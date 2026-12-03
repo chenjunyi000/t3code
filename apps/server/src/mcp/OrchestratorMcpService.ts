@@ -3041,8 +3041,16 @@ const make = Effect.gen(function* () {
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
-        yield* requireCapability(callerScope);
-        const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+        const parentRun =
+          ThreadManagementService.latestActiveRun(parent) ??
+          (yield* backgroundSubagentRun(scope, parent.thread.id));
+        if (parentRun?.agentTeam !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "Workers in a named agent team must run in the team's environment.",
+          );
+        }
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
@@ -3084,9 +3092,18 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const defaultWorker = parentRun.agentTeam?.profile.workers[0];
       const target = yield* resolveTargetRechecking({
         parent,
-        target: input.target,
+        target:
+          input.target ??
+          (defaultWorker === undefined
+            ? undefined
+            : {
+                providerInstanceId: defaultWorker.instanceId,
+                model: defaultWorker.model,
+                ...(defaultWorker.options === undefined ? {} : { options: defaultWorker.options }),
+              }),
         providers,
         cwd: yield* parentWorkspaceCwd(parent),
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,

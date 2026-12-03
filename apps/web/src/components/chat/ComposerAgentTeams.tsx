@@ -129,10 +129,10 @@ export function ComposerAgentTeams(props: {
       guidance: profile.leadGuidance ?? "",
       parallel: profile.maxParallelWorkers?.toString() ?? "",
     });
-  const apply = (profile: AgentTeamProfile) => {
+  const apply = (profileId: AgentTeamProfileId, profile: AgentTeamProfile) => {
     if (!props.canApply || props.disabled || !leadAllowed(profile.lead)) return;
     props.onSelectLead(profile.lead.instanceId, profile.lead.model);
-    props.onPromptEdit((prompt) => applyNamedTeamTaskBrief(prompt, profile));
+    props.onPromptEdit((prompt) => applyNamedTeamTaskBrief(prompt, profileId, profile));
     setOpen(false);
   };
 
@@ -286,7 +286,7 @@ export function ComposerAgentTeams(props: {
                       size="xs"
                       variant="outline"
                       disabled={!props.canApply || props.disabled || !leadAllowed(profile.lead)}
-                      onClick={() => apply(profile)}
+                      onClick={() => apply(AgentTeamProfileId.make(profileId), profile)}
                     >
                       <T>Use team</T>
                     </Button>
