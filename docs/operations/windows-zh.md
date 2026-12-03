@@ -20,6 +20,6 @@ vp run dist:desktop:win:x64
 
 ## 获取和验收安装包
 
-本机构建使用 [Windows 构建依赖](./00_development.md#windows-installer-prerequisites)，安装包输出到 `release/`。将 `windows-zh` 推送至 fork 后，可在 GitHub Actions 的 **Windows Chinese build** 下载 `t3code-windows-x64` 构建产物。该工作流生成未签名的原生 Windows 测试包。需要在 Windows 上运行 WSL 后端时，按 [发布手册](./03_release.md#windows-payload-topology-and-update-validation) 打包匹配架构的 Linux CLI。
+本机构建使用 [Windows 构建依赖](./00_development.md#windows-installer-prerequisites)，安装包输出到 `release/`。将 `windows-zh` 推送至 fork 后，可在 GitHub Actions 的 **Windows Chinese build** 下载 `t3code-windows-x64`。该工作流生成未签名的 Windows x64 安装包，并内嵌相同提交的 Linux CLI 供 WSL 使用。 [发布手册](./03_release.md#windows-payload-topology-and-update-validation)
 
 安装后切换到 **中文（简体）**，检查设置、聊天和托盘或原生菜单，然后重启验证选项仍然生效。用含中文和空格的路径打开项目，再用中文输入法输入文字，确认选词回车只提交候选字。准备公开分发时，按仓库的 [品牌说明](../../TRADEMARK.md) 配置 fork 品牌和发布渠道。

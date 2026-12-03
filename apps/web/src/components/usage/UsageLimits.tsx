@@ -20,7 +20,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { Fragment, useLayoutEffect, useState } from "react";
+import { Fragment, useLayoutEffect, useRef, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { observeResize } from "../../lib/observeResize";
@@ -267,15 +267,24 @@ export function useResetCredit(environmentId: EnvironmentId) {
   const [choice, setChoice] = useState<ResetCreditChoice | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
   const [status, setStatus] = useState<string | null>(null);
 
   const redeem = async () => {
     setConfirming(false);
-    if (!choice || !readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
+    if (
+      submitting.current ||
+      !choice ||
+      !readEnvironmentScope(environmentId, AuthProvidersManageScope)
+    )
+      return;
+    submitting.current = true;
     setBusy(true);
     setStatus(null);
-    const result = await consume({ environmentId, input: choice.input });
-    setBusy(false);
+    const result = await consume({ environmentId, input: choice.input }).finally(() => {
+      submitting.current = false;
+      setBusy(false);
+    });
     if (result._tag === "Success") {
       setStatus(result.value.warning ?? m(OUTCOME_TEXT[result.value.outcome]));
       return;
@@ -334,11 +343,13 @@ export function ResetCredits({
   input,
   credits,
   now,
+  accountLabel,
 }: {
   readonly environmentId: EnvironmentId;
   readonly input: ProviderConsumeResetCreditInput;
   readonly credits: ServerProviderResetCredits;
   readonly now: number;
+  readonly accountLabel?: string;
 }) {
   const { canManageProviders, choice, confirming, setConfirming, confirm, busy, status, redeem } =
     useResetCredit(environmentId);
@@ -355,7 +366,14 @@ export function ResetCredits({
               size="xs"
               variant="outline"
               disabled={busy || !canManageProviders}
-              onClick={() => confirm(choice)}
+              onClick={() =>
+                confirm({
+                  ...choice,
+                  confirmDescription: accountLabel
+                    ? gt`Use this credit on ${{ accountLabel }}? ${{ details: choice.confirmDescription }}`
+                    : choice.confirmDescription,
+                })
+              }
             >
               {busy ? gt`Using…` : choice.actionLabel}
             </Button>

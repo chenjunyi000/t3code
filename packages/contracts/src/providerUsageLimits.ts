@@ -138,6 +138,8 @@ export const ProviderConsumeResetCreditInput = Schema.Union([
   Schema.Struct({
     instanceId: ProviderInstanceId,
     creditId: Schema.optional(TrimmedNonEmptyString),
+    expectedAccountEmail: Schema.optional(TrimmedNonEmptyString),
+    expectedAccountWorkspaceId: Schema.optional(TrimmedNonEmptyString),
   }),
   UsageLimitSourceConsumeResetCreditInput,
 ]);

@@ -6,6 +6,7 @@ import { useGT, useMessages } from "gt-react";
 import { CircleAlertIcon } from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
+import { ComposerCodexAccounts } from "./ComposerCodexAccounts";
 import {
   ComposerFooterModeControls,
   ComposerModelPicker,
@@ -146,6 +147,9 @@ export function ComposerControlsBar(props: {
     measuredHiddenBlockCount,
   });
   const controlSize = composerControlsCollapsed ? "xs" : "sm";
+  const codexAccounts = providerInstanceEntries.filter(
+    (entry) => entry.driverKind === "codex" && entry.enabled,
+  );
   const gt = useGT();
   const m = useMessages();
   const applyThreadModelPick = useApplyThreadModelPick();
@@ -266,6 +270,20 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      {selectedProvider === "codex" && codexAccounts.length > 0 && !composerControlsHidden ? (
+        <ComposerCodexAccounts
+          key={environmentId}
+          environmentId={environmentId}
+          accounts={codexAccounts}
+          selectedInstanceId={selectedInstanceId}
+          selectedModel={selectedModel}
+          modelOptionsByInstance={modelOptionsByInstance}
+          disabled={providerCatalogPending || isSendBusy}
+          size={controlSize}
+          getModelDisabledReason={getModelDisabledReason}
+          onSelect={onProviderModelSelect}
+        />
+      ) : null}
 
       <>
         {restingBlockDefs.map((def, index) => {

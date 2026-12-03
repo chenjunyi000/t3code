@@ -20767,5 +20767,10 @@
         "v": "v"
       }
     }
-  ]
+  ],
+  "e21c58c0e3e501c0": "Codex 账号",
+  "4e83b0ecc0a65835": ["切换到 ", ["account"]],
+  "884646a5cf4253d5": "Codex 账号",
+  "f2f23e07cf6ed0fc": "切换账号",
+  "e0673a3b6b1f9cc9": ["要为 ", ["accountLabel"], " 使用这张重置卡吗？", ["details"]]
 }

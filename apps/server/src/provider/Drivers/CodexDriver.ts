@@ -369,7 +369,11 @@ export const CodexDriver: ProviderDriver<
     // until the outcome, and bound the wait so a hung app-server cannot hold the account lock.
     // Auth overlays use effectiveHomePath; the continuation key would conflate them with shared homes.
     const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
-    const consumeResetCredit: NonNullable<ProviderInstance["consumeResetCredit"]> = () =>
+    const consumeResetCredit: NonNullable<ProviderInstance["consumeResetCredit"]> = (
+      creditId,
+      expectedAccountEmail,
+      expectedAccountWorkspaceId,
+    ) =>
       resetCreditCoordinator
         .redeem(accountKey, (idempotencyKey) =>
           Effect.gen(function* () {
@@ -380,22 +384,51 @@ export const CodexDriver: ProviderDriver<
               cwd: process.cwd(),
               environment: processEnv,
             });
+            if (expectedAccountEmail !== undefined) {
+              const { account } = yield* client.request("account/read", { refreshToken: false });
+              if (
+                account?.type !== "chatgpt" ||
+                account.email?.trim().toLowerCase() !== expectedAccountEmail.trim().toLowerCase()
+              ) {
+                return yield* new ProviderDriverError({
+                  driver: DRIVER_KIND,
+                  instanceId,
+                  detail:
+                    "The Codex account changed. Refresh the account before using a reset credit.",
+                });
+              }
+            }
+            if (expectedAccountWorkspaceId !== undefined) {
+              const { accountId } = yield* client.request("account/rateLimits/read", {
+                excludeResetCreditDetails: true,
+              });
+              if (accountId?.trim() !== expectedAccountWorkspaceId) {
+                return yield* new ProviderDriverError({
+                  driver: DRIVER_KIND,
+                  instanceId,
+                  detail:
+                    "The Codex workspace changed. Refresh the account before using a reset credit.",
+                });
+              }
+            }
             const response = yield* client.request("account/rateLimitResetCredit/consume", {
               idempotencyKey,
+              ...(creditId !== undefined ? { creditId } : {}),
             });
             return response.outcome;
           }).pipe(Effect.scoped, Effect.timeout("20 seconds")),
         )
         .pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.mapError(
-            (cause) =>
-              new ProviderDriverError({
-                driver: DRIVER_KIND,
-                instanceId,
-                detail: "Codex could not redeem the reset credit.",
-                cause,
-              }),
+          Effect.mapError((cause) =>
+            cause instanceof ProviderDriverError
+              ? cause
+              : new ProviderDriverError({
+                  driver: DRIVER_KIND,
+                  instanceId,
+                  detail: "Codex could not redeem the reset credit.",
+                  cause,
+                }),
           ),
           Effect.tap((outcome) =>
             ResetCreditCoordinator.refreshAfterRedemption({

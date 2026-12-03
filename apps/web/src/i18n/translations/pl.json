@@ -23858,5 +23858,10 @@
         "v": "v"
       }
     }
-  ]
+  ],
+  "e21c58c0e3e501c0": "Codex accounts",
+  "4e83b0ecc0a65835": ["Switch to ", ["account"]],
+  "884646a5cf4253d5": "Codex accounts",
+  "f2f23e07cf6ed0fc": "Switch account",
+  "e0673a3b6b1f9cc9": ["Use this credit on ", ["accountLabel"], "? ", ["details"]]
 }
