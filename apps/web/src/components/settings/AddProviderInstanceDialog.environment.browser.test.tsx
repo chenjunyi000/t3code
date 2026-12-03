@@ -291,6 +291,27 @@ describe("AddProviderInstanceDialog environment routing", () => {
     expect(signInStep()).toBeNull();
   });
 
+  it("prefills the DeepSeek Harness command in the selected environment", async () => {
+    setup();
+    await using _screen = await render(dialog());
+    await click("Show more");
+    await click("DeepSeek Harness");
+    await click("Next");
+    await click("Add instance");
+
+    expect(settingsHooks.useMutation).toHaveBeenCalledWith(remoteEnvironmentId);
+    expect(settingsHooks.mutate).toHaveBeenCalledWith({
+      operation: "create",
+      instanceId: "acpRegistry_deepseek_harness",
+      instance: {
+        driver: "acpRegistry",
+        enabled: true,
+        displayName: "DeepSeek Harness",
+        config: { source: "local", commandPath: "dsh", commandArgs: ["--profile", "acp"] },
+      },
+    });
+  });
+
   it("rejects a queued save after the provider grant is revoked", async () => {
     setup();
     await using screen = await prepareCodexInstance();
