@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
+import { RunId, TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 
 export const AgentTeamProfileId = Schema.String.check(
@@ -36,6 +36,7 @@ export type AgentTeamProfile = typeof AgentTeamProfile.Type;
 export const AgentTeamRunSnapshot = Schema.Struct({
   profileId: AgentTeamProfileId,
   profile: AgentTeamProfile,
+  rootRunId: Schema.optionalKey(RunId),
 });
 export type AgentTeamRunSnapshot = typeof AgentTeamRunSnapshot.Type;
 

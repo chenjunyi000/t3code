@@ -877,6 +877,16 @@ export interface ProjectionStoreV2Shape {
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly getQueuedAgentTeamId: (
+    threadId: ThreadId,
+  ) => Effect.Effect<RunId | undefined, ProjectionStoreV2Error>;
+  readonly getAgentTeamWorkerQueue: (
+    teamRunId: RunId,
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly status: "queued" | "active" }>,
+    ProjectionStoreV2Error
+  >;
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
@@ -6890,6 +6900,32 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(threadId)),
       );
 
+    const getQueuedAgentTeamId: ProjectionStoreV2Shape["getQueuedAgentTeamId"] = (threadId) =>
+      sql<{ readonly teamRunId: RunId }>`
+        SELECT json_extract(payload_json, '$.agentTeamWorkerOfRunId') AS teamRunId
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId} AND status = 'queued'
+          AND json_extract(payload_json, '$.agentTeamWorkerOfRunId') IS NOT NULL
+        LIMIT 1
+      `.pipe(
+        Effect.map((rows) => rows[0]?.teamRunId),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
+    const getAgentTeamWorkerQueue: ProjectionStoreV2Shape["getAgentTeamWorkerQueue"] = (
+      teamRunId,
+      threadId,
+    ) =>
+      sql<{ readonly threadId: ThreadId; readonly status: "queued" | "active" }>`
+        SELECT thread_id AS threadId,
+          CASE WHEN status = 'queued' THEN 'queued' ELSE 'active' END AS status
+        FROM orchestration_v2_projection_runs
+        WHERE status IN ('queued', 'starting', 'running', 'waiting')
+          AND json_extract(payload_json, '$.agentTeamWorkerOfRunId') = ${teamRunId}
+          AND (status <> 'queued' OR json_extract(payload_json, '$.queueHeld') IS NOT 1)
+        ORDER BY requested_at, run_id
+      `.pipe(Effect.mapError(controlReadError(threadId)));
+
     const getMessageCount: ProjectionStoreV2Shape["getMessageCount"] = (threadId) =>
       sql<{
         count: number;
@@ -10455,6 +10491,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
+      getQueuedAgentTeamId: readOnReader(getQueuedAgentTeamId),
+      getAgentTeamWorkerQueue: readOnReader(getAgentTeamWorkerQueue),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),

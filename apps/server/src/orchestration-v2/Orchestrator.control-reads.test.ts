@@ -94,13 +94,19 @@ const makeTestLayer = (
   );
 const layerTest = makeTestLayer();
 
-it.effect("binds named team delegation to the run's stored roster", () =>
+it.effect("binds team delegation to its saved roster and waits for a free worker slot", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const eventSink = yield* EventSink.EventSinkV2;
     const settings = yield* ServerSettings.ServerSettingsService;
     const profileId = AgentTeamProfileId.make("team_review");
-    const profile = { name: "Review team", lead: modelSelection, workers: [modelSelection] };
+    const profile = {
+      name: "Review team",
+      lead: modelSelection,
+      workers: [modelSelection],
+      maxParallelWorkers: 1,
+    };
     yield* settings.updateSettings({ agentTeamProfiles: { [profileId]: profile } });
     const threadId = ThreadId.make("thread:team-roster");
     yield* orchestrator.dispatch({
@@ -130,7 +136,7 @@ it.effect("binds named team delegation to the run's stored roster", () =>
       creationSource: "web",
     });
     const parentRun = (yield* projections.getThreadProjection(threadId)).runs[0]!;
-    assert.deepEqual(parentRun.agentTeam, { profileId, profile });
+    assert.deepEqual(parentRun.agentTeam, { profileId, profile, rootRunId: parentRun.id });
     const newModel = { ...modelSelection, model: "another-model" };
     yield* settings.updateSettings({
       agentTeamProfiles: { [profileId]: { ...profile, workers: [newModel] } },
@@ -157,6 +163,17 @@ it.effect("binds named team delegation to the run's stored roster", () =>
     assert.isTrue(Result.isFailure(rejected));
     assert.isEmpty((yield* projections.getThreadProjection(threadId)).subagents);
 
+    const sequence = yield* eventSink.latestSequence();
+    const awaitStarting = (runId: RunId) =>
+      eventSink.stream({ afterSequence: sequence, eventType: "run.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === runId &&
+            event.payload.status === "starting",
+        ),
+        Stream.runHead,
+      );
     yield* orchestrator.dispatch({
       ...delegate,
       commandId: CommandId.make("delegate-original-team-roster"),
@@ -164,7 +181,61 @@ it.effect("binds named team delegation to the run's stored roster", () =>
     });
     const childId = (yield* projections.getThreadProjection(threadId)).subagents[0]!.childThreadId!;
     const childRun = (yield* projections.getThreadProjection(childId)).runs[0]!;
-    assert.deepEqual(childRun.agentTeam, { profileId, profile });
+    assert.deepEqual(childRun.agentTeam, parentRun.agentTeam);
+    assert.equal(childRun.agentTeamWorkerOfRunId, parentRun.id);
+    yield* awaitStarting(childRun.id);
+
+    const prepared = yield* orchestrator.dispatch({
+      ...delegate,
+      commandId: CommandId.make("delegate-prepared-team-worker"),
+      modelSelection,
+      workspaceStrategy: { type: "worktree", baseRef: "main" },
+    });
+    const worker = prepared.storedEvents.flatMap(({ event }) =>
+      event.type === "run.created" ? [event.payload] : [],
+    )[0]!;
+    assert.equal(worker.status, "preparing");
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("bind-prepared-team-worker"),
+      threadId: worker.threadId,
+      worktreePath: "/repo-worktrees/team-worker",
+    });
+    yield* orchestrator.dispatch({
+      type: "prepared-run.release",
+      commandId: CommandId.make("release-prepared-team-worker"),
+      threadId: worker.threadId,
+      runId: worker.id,
+    });
+    assert.equal((yield* projections.getRun(worker.threadId, worker.id))?.status, "queued");
+    yield* orchestrator.dispatch({
+      type: "queued-run.start",
+      commandId: CommandId.make("start-prepared-team-worker"),
+      threadId: worker.threadId,
+      runId: worker.id,
+    });
+    assert.equal((yield* projections.getRun(worker.threadId, worker.id))?.status, "queued");
+
+    const completedAt = yield* DateTime.now;
+    yield* eventSink.writeWithEffects({
+      events: [
+        {
+          id: EventId.make("failed-first-team-worker"),
+          type: "run.updated",
+          threadId: childId,
+          runId: childRun.id,
+          occurredAt: completedAt,
+          payload: {
+            ...(yield* projections.getRun(childId, childRun.id))!,
+            status: "failed",
+            completedAt,
+          },
+        },
+      ],
+      effects: [],
+    });
+    yield* awaitStarting(worker.id);
+    assert.equal((yield* projections.getRun(worker.threadId, worker.id))?.status, "starting");
   }).pipe(Effect.provide(layerTest)),
 );
 

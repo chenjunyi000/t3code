@@ -1784,6 +1784,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
   const nativeImportLocks = yield* KeyedLock.make<ProviderThreadId>();
+  const agentTeamAdmission = yield* KeyedLock.make<RunId>();
   // Read once: the policy is fixed for the server's life, and dispatch takes it as an input.
   const { managedPolicy } = serverSettings;
   const runtimeModeCeiling: RuntimeModeCeiling | undefined =
@@ -2660,7 +2661,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly userStarted?: boolean;
       },
     ) {
-      if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
       const recentRuns: ProjectionRecordFilter["recentCommandRuns"] = {
         keepRunIds: [options?.failedRunId, options?.endedRunId, options?.queuedRunId].flatMap(
           (runId) => (runId === undefined ? [] : [runId]),
@@ -2725,6 +2725,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const teamRunId = storedQueuedRun.agentTeamWorkerOfRunId;
+      const team = storedQueuedRun.agentTeam;
+      if (teamRunId !== undefined && team?.profile.maxParallelWorkers !== undefined) {
+        const workers = yield* projectionStore.getAgentTeamWorkerQueue(teamRunId, threadId);
+        if (
+          workers.filter((worker) => worker.status === "active").length >=
+          team.profile.maxParallelWorkers
+        ) {
+          return;
+        }
+      }
+      if (
+        team !== undefined &&
+        teamRunId !== undefined &&
+        !isAgentTeamWorkerAllowed(team, modelSelection)
+      ) {
+        return yield* failQueuedRunStart(
+          threadId,
+          "Choose a model listed in this worker's agent team.",
+          storedQueuedRun.id,
+        );
+      }
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
@@ -3578,12 +3600,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   );
 
   // A provider failure hold leaves buffered wakes unheld, so a second pass starts the first one.
-  const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
-    startNextQueuedRunOnce(...args).pipe(
+  const startNextQueuedRun = Effect.fnUntraced(function* (
+    ...args: Parameters<typeof startNextQueuedRunOnce>
+  ) {
+    const [threadId] = args;
+    if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
+    const teamRunId = yield* projectionStore.getQueuedAgentTeamId(threadId);
+    const start = startNextQueuedRunOnce(...args).pipe(
       Effect.flatMap((wakeLeftUnheld) =>
-        wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
+        wakeLeftUnheld === true ? startNextQueuedRunOnce(threadId) : Effect.void,
       ),
     );
+    // Callers hold the child thread lock. The team lock spans the admission check and commit.
+    yield* teamRunId === undefined ? start : agentTeamAdmission.withLock(teamRunId, start);
+  });
+
+  const drainAgentTeamQueue = Effect.fnUntraced(function* (
+    teamRunId: RunId,
+    sourceThreadId: ThreadId,
+  ) {
+    const workers = yield* projectionStore.getAgentTeamWorkerQueue(teamRunId, sourceThreadId);
+    const queuedThreads = new Set(
+      workers.filter((worker) => worker.status === "queued").map((worker) => worker.threadId),
+    );
+    for (const threadId of queuedThreads) {
+      yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId)).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to start a queued agent team worker", {
+            teamRunId,
+            threadId,
+            cause,
+          }),
+        ),
+      );
+    }
+  });
 
   const readContinuationStartRetry = Effect.fnUntraced(function* (
     threadId: ThreadId,
@@ -7752,7 +7803,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const childTeam =
       inheritedTeam ??
       (projection.thread.lineage.relationshipToParent === "subagent"
-        ? latestExecutedRun(projection.runs)?.agentTeam
+        ? projection.runs.findLast((run) => run.agentTeam !== undefined)?.agentTeam
         : undefined);
     if (selectedTeam !== undefined && childTeam !== undefined) {
       return yield* new OrchestratorDispatchError({
@@ -7761,12 +7812,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "Choose an agent team on its lead thread, not on a worker thread.",
       });
     }
-    const agentTeam =
+    const agentTeam: AgentTeamRunSnapshot | undefined =
       selectedTeam ??
       childTeam ??
       (continuedTeamRunId === undefined
         ? undefined
         : projection.runs.find((run) => run.id === continuedTeamRunId)?.agentTeam);
+    const agentTeamWorkerOfRunId =
+      childTeam?.profile.maxParallelWorkers === undefined ? undefined : childTeam.rootRunId;
+    const waitsForTeamSlot = agentTeamWorkerOfRunId !== undefined;
+    const teamRunMetadata = (runId: RunId) => ({
+      ...(agentTeam === undefined
+        ? {}
+        : { agentTeam: { ...agentTeam, rootRunId: agentTeam.rootRunId ?? runId } }),
+      ...(agentTeamWorkerOfRunId === undefined ? {} : { agentTeamWorkerOfRunId }),
+    });
     const activeProviderInstanceId = projection.providerThreads.find(
       (candidate) => candidate.id === projection.thread.activeProviderThreadId,
     )?.providerInstanceId;
@@ -8738,7 +8798,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
-        ...(agentTeam === undefined ? {} : { agentTeam }),
+        ...teamRunMetadata(runId),
         providerThreadId: queuedProviderThread.id,
         userMessageId: command.messageId,
         rootNodeId,
@@ -9158,7 +9218,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
       const rootNodeId = idAllocator.derive.rootNode({ runId });
       const checkpointScope =
-        dispatchMode.type === "defer_start"
+        dispatchMode.type === "defer_start" || waitsForTeamSlot
           ? null
           : yield* runtimePolicy
               .resolve({
@@ -9186,13 +9246,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
-        ...(agentTeam === undefined ? {} : { agentTeam }),
+        ...teamRunMetadata(runId),
         providerThreadId,
         userMessageId: command.messageId,
         rootNodeId,
         activeAttemptId: attemptId,
-        status: dispatchMode.type === "defer_start" ? "preparing" : "starting",
-        queuePosition: null,
+        status:
+          dispatchMode.type === "defer_start"
+            ? "preparing"
+            : waitsForTeamSlot
+              ? "queued"
+              : "starting",
+        queuePosition: dispatchMode.type !== "defer_start" && waitsForTeamSlot ? ordinal : null,
         requestedAt: now,
         startedAt: null,
         completedAt: null,
@@ -9464,7 +9529,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: command.threadId,
         request: { type: "provider-turn.start", runId },
       } satisfies PendingOrchestrationEffectV2;
-      if (dispatchMode.type !== "defer_start") {
+      if (dispatchMode.type !== "defer_start" && !waitsForTeamSlot) {
         yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
       }
       return;
@@ -10008,12 +10073,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ordinal,
       providerInstanceId: modelSelection.instanceId,
       modelSelection,
+      ...teamRunMetadata(runId),
       providerThreadId: providerThread.id,
       userMessageId: command.messageId,
       rootNodeId,
       activeAttemptId: attemptId,
-      status: "starting",
-      queuePosition: null,
+      status: waitsForTeamSlot ? "queued" : "starting",
+      queuePosition: waitsForTeamSlot ? ordinal : null,
       requestedAt: now,
       startedAt: null,
       completedAt: null,
@@ -10517,7 +10583,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId: command.threadId,
       request: { type: "provider-turn.start", runId },
     } satisfies PendingOrchestrationEffectV2;
-    yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
+    if (!waitsForTeamSlot) yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
   });
 
   // A native background subagent keeps working, and delegating, after the latest run settles.
@@ -10763,7 +10829,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
       } satisfies Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
-      yield* dispatchMessage(childMessageCommand, events, effects, parentRun.agentTeam);
+      const parentTeam = parentRun.agentTeam;
+      yield* dispatchMessage(
+        childMessageCommand,
+        events,
+        effects,
+        parentTeam === undefined
+          ? undefined
+          : { ...parentTeam, rootRunId: parentTeam.rootRunId ?? parentRun.id },
+      );
 
       const childProjection = yield* getProjectionWithPendingEvents(childThreadId, events);
       const childRun = childProjection.runs[0];
@@ -13615,6 +13689,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const now = yield* DateTime.now;
+      const emitEvent = emit(events, command);
+      const completePreparation = emitEvent({
+        type: "turn-item.updated",
+        threadId: command.threadId,
+        runId: state.run.id,
+        nodeId: state.rootNode.id,
+        providerInstanceId: state.run.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...state.preparationItem,
+          status: "completed",
+          title: "Workspace ready",
+          output: "Workspace preparation completed.",
+          exitCode: 0,
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
+      if (state.run.agentTeamWorkerOfRunId !== undefined) {
+        yield* completePreparation;
+        yield* emitEvent({
+          type: "run.updated",
+          threadId: command.threadId,
+          runId: state.run.id,
+          nodeId: state.rootNode.id,
+          providerInstanceId: state.run.providerInstanceId,
+          occurredAt: now,
+          payload: { ...state.run, status: "queued", queuePosition: 1 },
+        });
+        return;
+      }
       const resolvedRuntimePolicy = yield* runtimePolicy
         .resolve({ thread: projection.thread, modelSelection: state.run.modelSelection })
         .pipe(mapDispatchError(command));
@@ -13628,7 +13733,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           createdAt: now,
         })
         .pipe(mapDispatchError(command));
-      const emitEvent = emit(events, command);
       yield* emitEvent({
         type: "checkpoint-scope.created",
         threadId: command.threadId,
@@ -13647,23 +13751,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: { ...state.rootNode, checkpointScopeId: checkpointScope.id },
       });
-      yield* emitEvent({
-        type: "turn-item.updated",
-        threadId: command.threadId,
-        runId: state.run.id,
-        nodeId: state.rootNode.id,
-        providerInstanceId: state.run.providerInstanceId,
-        occurredAt: now,
-        payload: {
-          ...state.preparationItem,
-          status: "completed",
-          title: "Workspace ready",
-          output: "Workspace preparation completed.",
-          exitCode: 0,
-          completedAt: now,
-          updatedAt: now,
-        },
-      });
+      yield* completePreparation;
       yield* emitEvent({
         type: "run.updated",
         threadId: command.threadId,
@@ -18054,6 +18142,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // Projections already contain historical terminals; replaying them delays startup queue promotion with database size.
   const terminalEventsAfterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
+  const teamQueueReactions = yield* KeyedLock.makeRunner<RunId>();
+  yield* Stream.merge(
+    eventSink.stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.created" }),
+    eventSink.stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.updated" }),
+  ).pipe(
+    Stream.runForEach(({ event }) => {
+      if (event.type !== "run.created" && event.type !== "run.updated") return Effect.void;
+      const run = event.payload;
+      const teamRunId = run.agentTeamWorkerOfRunId;
+      if (
+        teamRunId === undefined ||
+        (run.status !== "queued" && delegatedTaskTerminalStatus(run.status) === null)
+      )
+        return Effect.void;
+      return teamQueueReactions.run(
+        teamRunId,
+        drainAgentTeamQueue(teamRunId, run.threadId).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to drain the agent team worker queue", { teamRunId, cause }),
+          ),
+        ),
+      );
+    }),
+    Effect.forkScoped,
+  );
   // Filter run updates before buffering so blocked queue promotion does not retain unrelated tool bodies.
   yield* eventSink
     .stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.updated" })

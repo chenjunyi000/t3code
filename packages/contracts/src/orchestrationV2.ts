@@ -900,6 +900,7 @@ export const OrchestrationV2Run = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
   agentTeam: Schema.optional(AgentTeamRunSnapshot),
+  agentTeamWorkerOfRunId: Schema.optionalKey(RunId),
   providerThreadId: Schema.NullOr(ProviderThreadId),
   userMessageId: MessageId,
   rootNodeId: Schema.NullOr(NodeId),
