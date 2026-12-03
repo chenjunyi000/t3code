@@ -1,0 +1,33 @@
+import * as Schema from "effect/Schema";
+import { TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
+import { ModelSelection } from "./modelSelection.ts";
+
+export const AgentTeamProfileId = Schema.String.check(
+  Schema.isPattern(/^team_[a-z0-9][a-z0-9_-]{0,58}$/u),
+).pipe(Schema.brand("AgentTeamProfileId"));
+export type AgentTeamProfileId = typeof AgentTeamProfileId.Type;
+
+/** The worker selection includes provider instance so accounts can share a model ID. */
+export const AgentTeamProfile = Schema.Struct({
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
+  lead: ModelSelection,
+  workers: Schema.Array(ModelSelection)
+    .check(Schema.isMinLength(1), Schema.isMaxLength(24))
+    .check(
+      Schema.makeFilter((workers) => {
+        const keys = new Set(
+          workers.map(({ instanceId, model }) => JSON.stringify([instanceId, model])),
+        );
+        return (
+          keys.size === workers.length ||
+          "Each worker model must be unique within its provider instance."
+        );
+      }),
+    ),
+  leadGuidance: Schema.optionalKey(TrimmedString.check(Schema.isMaxLength(16_384))),
+  /** Omitted means no preset cap. The runtime's safety and permission limits still apply. */
+  maxParallelWorkers: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 24 })),
+  ),
+});
+export type AgentTeamProfile = typeof AgentTeamProfile.Type;

@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  AgentTeamProfileId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -32,6 +33,58 @@ const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 
 const FOLDED_SERVER_SETTINGS = { ...DEFAULT_SERVER_SETTINGS, projectSettingsFolded: true };
+
+describe("agent team profiles", () => {
+  const first = AgentTeamProfileId.make("team_research");
+  const second = AgentTeamProfileId.make("team_review");
+  const codex = { instanceId: ProviderInstanceId.make("codex"), model: "shared-model" };
+  const deepSeek = { instanceId: ProviderInstanceId.make("deepseek"), model: "shared-model" };
+  const profile = {
+    name: "Review",
+    lead: codex,
+    workers: [codex, deepSeek],
+    leadGuidance: "Review the changes.",
+  };
+
+  it("defaults older settings to an empty profile list", () => {
+    expect(decodeServerSettings({}).agentTeamProfiles).toEqual({});
+  });
+
+  it("replaces one profile without changing others, and deletes only the selected profile", () => {
+    const initial = applyServerSettingsPatch(
+      DEFAULT_SERVER_SETTINGS,
+      decodeServerSettingsPatch({ agentTeamProfiles: { [first]: profile, [second]: profile } }),
+    );
+    const updated = applyServerSettingsPatch(
+      initial,
+      decodeServerSettingsPatch({
+        agentTeamProfiles: { [first]: { name: "Research", lead: codex, workers: [deepSeek] } },
+      }),
+    );
+    expect(updated.agentTeamProfiles[first]).toEqual({
+      name: "Research",
+      lead: codex,
+      workers: [deepSeek],
+    });
+    expect(updated.agentTeamProfiles[second]).toEqual(profile);
+    expect(
+      applyServerSettingsPatch(updated, { agentTeamProfiles: { [first]: null } }).agentTeamProfiles,
+    ).toEqual({ [second]: profile });
+  });
+
+  it("rejects repeated provider-and-model pairs and invalid parallel limits", () => {
+    expect(() =>
+      decodeServerSettingsPatch({
+        agentTeamProfiles: { [first]: { ...profile, workers: [codex, codex] } },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({
+        agentTeamProfiles: { [first]: { ...profile, maxParallelWorkers: 0 } },
+      }),
+    ).toThrow();
+  });
+});
 
 describe("fallbackTextGenerationModelSelection", () => {
   it("uses Big Pickle when only OpenCode is enabled", () => {
