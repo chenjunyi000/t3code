@@ -2054,13 +2054,52 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         )
       : Effect.void;
 
+  const resolveLocalLaunch = Effect.fn("AcpRegistryCatalog.resolveLocalLaunch")(function* (
+    command: string,
+    args: ReadonlyArray<string>,
+    environment: NodeJS.ProcessEnv,
+  ) {
+    if (platform !== "win32" || path.basename(command).toLowerCase() !== "dsh.cmd") {
+      yield* validateLocalExecutable(command);
+      return { command, args };
+    }
+    const shimDirectory = path.dirname(command);
+    const packageRoot = path.join(shimDirectory, "node_modules", "@deepseek-ai", "dsh");
+    const manifestPath = path.join(packageRoot, "package.json");
+    const unavailable = new AcpRegistryError({
+      reason: "runner_unavailable",
+      detail:
+        "DeepSeek Harness could not be started. Reinstall it with npm install -g @deepseek-ai/dsh, then refresh the provider.",
+    });
+    const info = yield* fileSystem.stat(manifestPath).pipe(Effect.mapError(() => unavailable));
+    if (info.type !== "File" || info.size > MAX_PACKAGE_MANIFEST_BYTES) return yield* unavailable;
+    const manifest = yield* fileSystem.readFileString(manifestPath).pipe(
+      Effect.flatMap(decodeNpmPackageManifest),
+      Effect.mapError(() => unavailable),
+    );
+    const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.dsh;
+    if (manifest.name !== "@deepseek-ai/dsh" || !bin || !/\.[cm]?js$/iu.test(bin)) {
+      return yield* unavailable;
+    }
+    const script = yield* assertExecutableInRoot(packageRoot, path.resolve(packageRoot, bin)).pipe(
+      Effect.mapError(() => unavailable),
+    );
+    const node =
+      (yield* resolveExecutable(path.join(shimDirectory, "node.exe"), environment)) ??
+      (yield* resolveExecutable("node.exe", environment));
+    if (!node || path.extname(node).toLowerCase() !== ".exe") return yield* unavailable;
+    return { command: node, args: [script, ...args] };
+  });
+
   const inspect: AcpRegistryCatalog["Service"]["inspect"] = Effect.fn("AcpRegistryCatalog.inspect")(
     function* (settings, environment) {
       if (settings.source === "local") {
         const command = settings.commandPath.trim();
         if (!command) return { status: "unconfigured" } as const;
-        const executable = yield* resolveExecutable(command, environment ?? hostEnvironment);
-        if (executable !== undefined) yield* validateLocalExecutable(executable);
+        const env = environment ?? hostEnvironment;
+        const executable = yield* resolveExecutable(command, env);
+        if (executable !== undefined)
+          yield* resolveLocalLaunch(executable, settings.commandArgs, env);
         return executable === undefined
           ? ({
               status: "missing_runner",
@@ -2280,17 +2319,17 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             detail: "Local ACP executable is not available on this environment's PATH.",
           });
         }
-        yield* validateLocalExecutable(command);
-        const root = path.parse(command).root;
+        const launch = yield* resolveLocalLaunch(command, settings.commandArgs, env);
+        const root = path.parse(launch.command).root;
         // Resolve only the base so symlink/.. segments keep filesystem semantics.
-        const absoluteCommand = path.isAbsolute(command)
-          ? command
-          : `${path.resolve(root)}${path.sep}${command.slice(root.length)}`;
+        const absoluteCommand = path.isAbsolute(launch.command)
+          ? launch.command
+          : `${path.resolve(root)}${path.sep}${launch.command.slice(root.length)}`;
         return {
           distribution: "local",
           spawn: {
             command: absoluteCommand,
-            args: settings.commandArgs,
+            args: launch.args,
             cwd,
             env,
             shell: false,

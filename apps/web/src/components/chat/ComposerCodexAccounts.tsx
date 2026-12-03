@@ -68,6 +68,7 @@ export function ComposerCodexAccounts({
         title={gt`Codex accounts`}
       >
         <UsersIcon className="size-4" />
+        <span className="hidden whitespace-nowrap lg:inline">{gt`Codex accounts`}</span>
       </DialogTrigger>
       <DialogPopup>
         <DialogHeader>

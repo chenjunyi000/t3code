@@ -349,9 +349,12 @@ describe("AcpRegistrySupport", () => {
           registryUrl,
         }).pipe(
           Effect.provideService(HostProcess.Platform, "win32"),
-          Effect.provideService(SpawnExecutableResolution, async () => `C:\\bin\\dsh${extension}`),
+          Effect.provideService(
+            SpawnExecutableResolution,
+            async () => `C:\\bin\\custom${extension}`,
+          ),
         );
-        const localSettings = decodeAcpRegistrySettings({ source: "local", commandPath: "dsh" });
+        const localSettings = decodeAcpRegistrySettings({ source: "local", commandPath: "custom" });
         for (const failure of [
           yield* windowsResolver.inspect(localSettings).pipe(Effect.flip),
           yield* windowsResolver.resolve(localSettings, "/workspace").pipe(Effect.flip),
@@ -362,6 +365,51 @@ describe("AcpRegistrySupport", () => {
           });
         }
       }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layerResolver(() => Effect.die("unexpected registry request"))),
+    ),
+  );
+
+  it.effect("launches the Windows DeepSeek npm entry directly with its ACP arguments", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3 dsh npm " });
+      const pkg = path.join(root, "node_modules", "@deepseek-ai", "dsh");
+      const entry = path.join(pkg, "lib", "bin.js");
+      const shim = path.join(root, "dsh.cmd");
+      const node = path.join(root, "node.exe");
+      yield* fileSystem.makeDirectory(path.dirname(entry), { recursive: true });
+      yield* fileSystem.writeFileString(entry, "");
+      yield* fileSystem.writeFileString(
+        path.join(pkg, "package.json"),
+        JSON.stringify({ name: "@deepseek-ai/dsh", version: "1.0.0", bin: { dsh: "lib/bin.js" } }),
+      );
+      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir: root,
+        toolsDir: path.join(root, "tools"),
+        registryUrl,
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(SpawnExecutableResolution, async (command) => {
+          if (command === "dsh") return shim;
+          if (command === node) return node;
+          return undefined;
+        }),
+      );
+      const config = settings({
+        source: "local",
+        commandPath: "dsh",
+        commandArgs: ["--profile", "acp"],
+      });
+      expect(yield* resolver.inspect(config)).toMatchObject({ status: "ready" });
+      const resolved = yield* resolver.resolve(config, root);
+      expect(resolved.spawn).toMatchObject({
+        command: node,
+        args: [yield* fileSystem.realPath(entry), "--profile", "acp"],
+        shell: false,
+      });
     }).pipe(
       Effect.scoped,
       Effect.provide(layerResolver(() => Effect.die("unexpected registry request"))),

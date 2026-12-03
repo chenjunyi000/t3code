@@ -80,6 +80,9 @@ jobs:
         run: vp install --frozen-lockfile
       - name: Check translation catalogs
         run: vp run i18n:check
+      - name: Check the Windows DeepSeek launcher
+        working-directory: packages/provider-acp-registry
+        run: vp test run src/server/AcpRegistrySupport.test.ts -t "launches the Windows DeepSeek npm entry directly"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: t3code-wsl-x64

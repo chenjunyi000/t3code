@@ -4,7 +4,7 @@ import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 
 import { Radio as RadioPrimitive } from "@base-ui/react/radio";
 import { CheckIcon, ChevronDownIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import {
@@ -198,6 +198,7 @@ export function AddProviderInstanceDialog({
   const [configByDriver, setConfigByDriver] = useState<Record<string, Record<string, unknown>>>({});
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const savingInstance = useRef(false);
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
 
   // Reserve Codex/Claude default ids because they run before configuration; other unconfigured slots are
@@ -360,25 +361,17 @@ export function AddProviderInstanceDialog({
     setHasAttemptedSubmit(false);
   };
 
-  const handleLocalAcpConfiguration = (preset?: {
-    readonly label: string;
-    readonly commandPath: string;
-    readonly commandArgs: ReadonlyArray<string>;
-  }) => {
+  const handleLocalAcpConfiguration = () => {
     setDriver(ACP_REGISTRY_DRIVER_KIND);
     setSelectedAcp(null);
     setIsManualAcpConfiguration(true);
     setConfigByDriver((existing) => ({
       ...existing,
-      [ACP_REGISTRY_DRIVER_KIND]: {
-        source: "local",
-        commandPath: preset?.commandPath ?? "",
-        commandArgs: preset?.commandArgs ?? [],
-      },
+      [ACP_REGISTRY_DRIVER_KIND]: { source: "local", commandArgs: [] },
     }));
     setIdentityByDriver((existing) =>
       updateProviderIdentityDraft(existing, ACP_REGISTRY_DRIVER_KIND, {
-        label: preset?.label ?? gt`Local ACP`,
+        label: gt`Local ACP`,
         instanceIdOverride: null,
       }),
     );
@@ -410,16 +403,31 @@ export function AddProviderInstanceDialog({
       ...(hasConfig ? { config } : {}),
       ...(isLocalAcp && localEnvironment.length > 0 ? { environment: localEnvironment } : {}),
     };
-    const brandedId = ProviderInstanceId.make(instanceId);
+    await saveInstance(
+      ProviderInstanceId.make(instanceId),
+      nextInstance,
+      isAcpRegistry && !isLocalAcp,
+    );
+  };
+
+  const saveInstance = async (
+    brandedId: ProviderInstanceId,
+    nextInstance: ProviderInstanceConfig,
+    showRegistrySetup: boolean,
+  ) => {
+    if (savingInstance.current) return;
+    savingInstance.current = true;
     setIsSaving(true);
     const result = await persistProviderInstance({
       operation: "create",
       instanceId: brandedId,
       instance: nextInstance,
+    }).finally(() => {
+      savingInstance.current = false;
+      setIsSaving(false);
     });
     if (result._tag === "Failure") {
       const error = squashAtomCommandFailure(result);
-      setIsSaving(false);
       toastManager.add({
         type: "error",
         title: gt`Could not add provider instance`,
@@ -430,19 +438,60 @@ export function AddProviderInstanceDialog({
       });
       return;
     }
-    onCreated?.(brandedId, driver);
-    if (isAcpRegistry && !isLocalAcp) {
+    onCreated?.(brandedId, nextInstance.driver);
+    if (showRegistrySetup) {
       setCreatedInstanceId(brandedId);
-      setIsSaving(false);
       setWizardStep(2);
       return;
     }
     toastManager.add({
       type: "success",
       title: gt`Provider instance added`,
-      description: gt`${{ provider: driverOption.label }} instance '${{ instanceId }}' was added.`,
+      description: gt`${{ provider: nextInstance.displayName ?? driverOption.label }} instance '${{ instanceId: brandedId }}' was added.`,
     });
     onOpenChange(false);
+  };
+
+  const addDeepSeek = () => {
+    if (!acpRegistryAllowed || !readEnvironmentScope(environmentId, AuthProvidersManageScope))
+      return;
+    const existing = Object.entries(settings.providerInstances ?? {}).find(([, instance]) => {
+      const config = instance.config;
+      return (
+        instance.driver === ACP_REGISTRY_DRIVER_KIND &&
+        typeof config === "object" &&
+        config !== null &&
+        "source" in config &&
+        config.source === "local" &&
+        "commandPath" in config &&
+        config.commandPath === "dsh" &&
+        "commandArgs" in config &&
+        Array.isArray(config.commandArgs) &&
+        config.commandArgs.length === 2 &&
+        config.commandArgs[0] === "--profile" &&
+        config.commandArgs[1] === "acp"
+      );
+    });
+    if (existing) {
+      onCreated?.(ProviderInstanceId.make(existing[0]), ACP_REGISTRY_DRIVER_KIND);
+      onOpenChange(false);
+      return;
+    }
+    const id = deriveAvailableInstanceId(
+      (label) => deriveInstanceId(ACP_REGISTRY_DRIVER_KIND, label),
+      "DeepSeek Harness",
+      existingIds,
+    );
+    void saveInstance(
+      ProviderInstanceId.make(id),
+      {
+        driver: ACP_REGISTRY_DRIVER_KIND,
+        enabled: true,
+        displayName: "DeepSeek Harness",
+        config: { source: "local", commandPath: "dsh", commandArgs: ["--profile", "acp"] },
+      },
+      false,
+    );
   };
   const handleIdentityKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.defaultPrevented || e.key !== "Enter" || e.repeat || e.nativeEvent.isComposing) return;
@@ -516,6 +565,31 @@ export function AddProviderInstanceDialog({
                   onValueChange={selectDriver}
                   aria-labelledby="add-instance-driver-label"
                 />
+                {isManagedDriverAllowed(managedPolicy, "codex") &&
+                !managedInstanceLocks(
+                  managedPolicy,
+                  ProviderDriverKind.make("codex"),
+                  m,
+                )?.configKeys.has("setupMode") ? (
+                  <ChatGptConnectionButton
+                    size="sm"
+                    disabled={!canManageProviders || isSaving}
+                    onClick={() => setAddingChatGptAccount(true)}
+                  >
+                    {gt`Add ChatGPT account`}
+                  </ChatGptConnectionButton>
+                ) : null}
+                {acpRegistryAllowed ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="justify-start"
+                    disabled={!canManageProviders || isSaving || isPreparingRegistryAgent}
+                    onClick={addDeepSeek}
+                  >
+                    DeepSeek Harness
+                  </Button>
+                ) : null}
                 <MultipleAccountsNote environmentId={environmentId} driver={driver} />
               </div>
 
@@ -597,28 +671,13 @@ export function AddProviderInstanceDialog({
                         </div>
                       ) : (
                         <>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            disabled={isPreparingRegistryAgent}
-                            onClick={() =>
-                              handleLocalAcpConfiguration({
-                                label: "DeepSeek Harness",
-                                commandPath: "dsh",
-                                commandArgs: ["--profile", "acp"],
-                              })
-                            }
-                          >
-                            DeepSeek Harness
-                          </Button>
                           <AcpRegistrySearchStep
                             environmentId={environmentId}
                             registry={registry}
                             providerInstances={settings.providerInstances}
                             onPrepared={handleAcpPrepared}
                             onManualConfiguration={handleManualAcpConfiguration}
-                            onLocalConfiguration={() => handleLocalAcpConfiguration()}
+                            onLocalConfiguration={handleLocalAcpConfiguration}
                           />
                           {isAcpRegistry && hasAttemptedSubmit && acpSelectionError ? (
                             <p className="mt-2 text-2xs text-destructive">{acpSelectionError}</p>

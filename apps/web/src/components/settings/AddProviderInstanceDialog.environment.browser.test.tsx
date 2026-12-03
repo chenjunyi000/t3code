@@ -291,13 +291,10 @@ describe("AddProviderInstanceDialog environment routing", () => {
     expect(signInStep()).toBeNull();
   });
 
-  it("prefills the DeepSeek Harness command in the selected environment", async () => {
+  it("adds DeepSeek Harness in the selected environment with one click", async () => {
     setup();
     await using _screen = await render(dialog());
-    await click("Show more");
     await click("DeepSeek Harness");
-    await click("Next");
-    await click("Add instance");
 
     expect(settingsHooks.useMutation).toHaveBeenCalledWith(remoteEnvironmentId);
     expect(settingsHooks.mutate).toHaveBeenCalledWith({

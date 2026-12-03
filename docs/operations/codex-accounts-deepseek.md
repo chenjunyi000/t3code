@@ -24,7 +24,7 @@ T3 Code 已有 `CodexDriver.consumeResetCredit` 和 `ResetCreditCoordinator`，�
 
 ## DeepSeek Harness
 
-添加提供方时，在 **Show more → DeepSeek Harness** 选中预设。在所选运行环境中需要安装 `@deepseek-ai/dsh`，向导会预填可编辑的本地 ACP 命令 `dsh` 与两个独立参数 `--profile`、`acp`。远端环境使用远端的可执行文件和登录。ACP 返回的模型 ID 原样传递，推理强度从 `thought_level` 配置项读取。
+在 **设置 → 提供方 → 添加提供方** 首屏点 **DeepSeek Harness** 即可添加。重复点击会打开已有的相同配置。所选运行环境需要安装 `@deepseek-ai/dsh`。T3 Code 会自动使用 `dsh --profile acp`，Windows 上会从 npm 包清单读取入口并直接用 Node 启动。已有的 DeepSeek 预设在升级后适用同一启动方式。远端环境使用远端的运行时和登录。
 
 Windows 复用 T3 Code 的可执行文件解析路径，验证 npm 安装生成的 `dsh.cmd`、带空格的路径和参数边界。权限审批、文件访问和取消沿用 ACP 适配器，探测沿用已有的 DeepSeek 临时会话历史处理。验收包括未安装、未登录、已登录后读取模型、一次完整聊天和会话恢复。 [DeepSeek CLI 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/cli-help.zh.md)
 
