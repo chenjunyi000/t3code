@@ -421,7 +421,7 @@ export const CodexDriver: ProviderDriver<
         .pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.mapError((cause) =>
-            cause instanceof ProviderDriverError
+            Schema.is(ProviderDriverError)(cause)
               ? cause
               : new ProviderDriverError({
                   driver: DRIVER_KIND,
