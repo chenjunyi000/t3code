@@ -21302,5 +21302,7 @@
   "4e83b0ecc0a65835": ["Switch to ", ["account"]],
   "884646a5cf4253d5": "Codex accounts",
   "f2f23e07cf6ed0fc": "Switch account",
-  "e0673a3b6b1f9cc9": ["Use this credit on ", ["accountLabel"], "? ", ["details"]]
+  "e0673a3b6b1f9cc9": ["Use this credit on ", ["accountLabel"], "? ", ["details"]],
+  "792d477ae0beaf14": "Add or remove team instructions in this draft",
+  "c7e5a58bbf143cd4": "Team task"
 }

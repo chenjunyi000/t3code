@@ -69,6 +69,7 @@ import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } fro
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
+import { hasTeamTaskBrief } from "./teamBrief";
 import {
   memo,
   use,
@@ -2838,6 +2839,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         reportedModelSelection={reportedModelSelection}
         promptUltrathink={promptUltrathink}
         onPromptEdit={editPromptFromTraitsStable}
+        teamTaskBriefActive={hasTeamTaskBrief(prompt)}
+        canInsertTeamTaskBrief={prompt.trim().length > 0}
         compatibleRuntimeMode={compatibleRuntimeMode}
         defaultRuntimeMode={props.defaultRuntimeMode}
         compatibleRuntimeModeOptions={compatibleRuntimeModeOptions}

@@ -20772,5 +20772,7 @@
   "4e83b0ecc0a65835": ["切换到 ", ["account"]],
   "884646a5cf4253d5": "Codex 账号",
   "f2f23e07cf6ed0fc": "切换账号",
-  "e0673a3b6b1f9cc9": ["要为 ", ["accountLabel"], " 使用这张重置卡吗？", ["details"]]
+  "e0673a3b6b1f9cc9": ["要为 ", ["accountLabel"], " 使用这张重置卡吗？", ["details"]],
+  "792d477ae0beaf14": "在此草稿中添加或移除团队分工说明",
+  "c7e5a58bbf143cd4": "团队任务"
 }
