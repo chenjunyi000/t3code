@@ -1,5 +1,9 @@
 import { OrchestrationMessageContext } from "./composerContext.ts";
-import { AgentTeamRunSnapshot } from "./agentTeam.ts";
+import {
+  AgentTeamDependencyIds,
+  AgentTeamRunSnapshot,
+  AgentTeamWorkerDependencies,
+} from "./agentTeam.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -901,6 +905,7 @@ export const OrchestrationV2Run = Schema.Struct({
   modelSelection: ModelSelection,
   agentTeam: Schema.optional(AgentTeamRunSnapshot),
   agentTeamWorkerOfRunId: Schema.optionalKey(RunId),
+  agentTeamWorkerDependencies: Schema.optionalKey(AgentTeamWorkerDependencies),
   providerThreadId: Schema.NullOr(ProviderThreadId),
   userMessageId: MessageId,
   rootNodeId: Schema.NullOr(NodeId),
@@ -3943,6 +3948,7 @@ export const OrchestrationV2Command = Schema.Union([
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+    dependsOn: Schema.optionalKey(AgentTeamDependencyIds),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     createdAt: Schema.optional(Schema.DateTimeUtc),

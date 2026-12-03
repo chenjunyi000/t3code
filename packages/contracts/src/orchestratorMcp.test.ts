@@ -13,6 +13,12 @@ const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegat
 const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWaitResult);
 
 describe("orchestrator MCP contracts", () => {
+  it("decodes task IDs for team dependencies", () => {
+    const task = "Apply the review findings.";
+    const dependsOn = ["node-review", "node-verify"];
+    expect(decodeDelegateTaskInput({ task, dependsOn }).dependsOn).toEqual(dependsOn);
+  });
+
   it("preserves Unicode whitespace in thread import branch names", () => {
     const schema = Schema.Struct({
       branch: OrchestratorMcpThreadImportInput.fields.branch,

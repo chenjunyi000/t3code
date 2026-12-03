@@ -94,7 +94,7 @@ const makeTestLayer = (
   );
 const layerTest = makeTestLayer();
 
-it.effect("binds team delegation to its saved roster and waits for a free worker slot", () =>
+it.effect("binds team delegation to its saved roster, parallel cap and task dependencies", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -164,13 +164,13 @@ it.effect("binds team delegation to its saved roster and waits for a free worker
     assert.isEmpty((yield* projections.getThreadProjection(threadId)).subagents);
 
     const sequence = yield* eventSink.latestSequence();
-    const awaitStarting = (runId: RunId) =>
+    const awaitRunStatus = (runId: RunId, status: OrchestrationV2Run["status"]) =>
       eventSink.stream({ afterSequence: sequence, eventType: "run.updated" }).pipe(
         Stream.filter(
           ({ event }) =>
             event.type === "run.updated" &&
             event.payload.id === runId &&
-            event.payload.status === "starting",
+            event.payload.status === status,
         ),
         Stream.runHead,
       );
@@ -179,11 +179,12 @@ it.effect("binds team delegation to its saved roster and waits for a free worker
       commandId: CommandId.make("delegate-original-team-roster"),
       modelSelection,
     });
-    const childId = (yield* projections.getThreadProjection(threadId)).subagents[0]!.childThreadId!;
+    const firstTask = (yield* projections.getThreadProjection(threadId)).subagents[0]!;
+    const childId = firstTask.childThreadId!;
     const childRun = (yield* projections.getThreadProjection(childId)).runs[0]!;
     assert.deepEqual(childRun.agentTeam, parentRun.agentTeam);
     assert.equal(childRun.agentTeamWorkerOfRunId, parentRun.id);
-    yield* awaitStarting(childRun.id);
+    yield* awaitRunStatus(childRun.id, "starting");
 
     const prepared = yield* orchestrator.dispatch({
       ...delegate,
@@ -234,8 +235,68 @@ it.effect("binds team delegation to its saved roster and waits for a free worker
       ],
       effects: [],
     });
-    yield* awaitStarting(worker.id);
+    yield* awaitRunStatus(worker.id, "starting");
     assert.equal((yield* projections.getRun(worker.threadId, worker.id))?.status, "starting");
+
+    const invalidDependency = yield* orchestrator
+      .dispatch({
+        ...delegate,
+        commandId: CommandId.make("delegate-with-invalid-team-dependency"),
+        modelSelection,
+        dependsOn: [NodeId.make("unknown-task")],
+      })
+      .pipe(Effect.result);
+    assert.isTrue(Result.isFailure(invalidDependency));
+    const preparedTask = (yield* projections.getThreadProjection(threadId)).subagents.find(
+      (task) => task.childThreadId === worker.threadId,
+    )!;
+    const dependent = yield* orchestrator.dispatch({
+      ...delegate,
+      commandId: CommandId.make("delegate-after-team-worker"),
+      modelSelection,
+      dependsOn: [preparedTask.id],
+    });
+    const dependentRun = dependent.storedEvents.flatMap(({ event }) =>
+      event.type === "run.created" ? [event.payload] : [],
+    )[0]!;
+    assert.deepEqual(dependentRun.agentTeamWorkerDependencies, {
+      parentThreadId: threadId,
+      taskIds: [preparedTask.id],
+    });
+    const afterFailed = yield* orchestrator.dispatch({
+      ...delegate,
+      commandId: CommandId.make("delegate-after-failed-team-worker"),
+      modelSelection,
+      dependsOn: [firstTask.id],
+    });
+    const afterFailedRun = afterFailed.storedEvents.flatMap(({ event }) =>
+      event.type === "run.created" ? [event.payload] : [],
+    )[0]!;
+    const finish = (run: OrchestrationV2Run) =>
+      eventSink.writeWithEffects({
+        events: [
+          {
+            id: EventId.make(`complete-team-worker:${run.id}`),
+            type: "run.updated",
+            threadId: run.threadId,
+            runId: run.id,
+            occurredAt: completedAt,
+            payload: { ...run, status: "completed", completedAt },
+          },
+        ],
+        effects: [],
+      });
+    yield* finish((yield* projections.getRun(worker.threadId, worker.id))!);
+    yield* awaitRunStatus(dependentRun.id, "starting");
+    assert.equal(
+      (yield* projections.getRun(dependentRun.threadId, dependentRun.id))?.status,
+      "starting",
+    );
+    yield* awaitRunStatus(afterFailedRun.id, "failed");
+    assert.equal(
+      (yield* projections.getRun(afterFailedRun.threadId, afterFailedRun.id))?.startedAt,
+      null,
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

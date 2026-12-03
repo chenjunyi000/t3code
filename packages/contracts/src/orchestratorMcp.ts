@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { AuthMcpClientAccess } from "./auth.ts";
+import { AgentTeamDependencyIds } from "./agentTeam.ts";
 import {
   ContextTransferId,
   EnvironmentId,
@@ -178,6 +179,12 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  dependsOn: Schema.optionalKey(
+    AgentTeamDependencyIds.annotate({
+      description:
+        "Named team only. IDs returned by earlier delegations from this thread in the same team task. Start after those tasks complete. Omit for independent work.",
+    }),
+  ),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:

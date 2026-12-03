@@ -60,6 +60,7 @@ import {
   type OrchestrationV2ModelSwitch,
   type OrchestrationV2Run,
   type AgentTeamRunSnapshot,
+  type AgentTeamWorkerDependencies,
   isAgentTeamWorkerAllowed,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadShell,
@@ -2649,6 +2650,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
+  const agentTeamDependencyState = (dependencies: AgentTeamWorkerDependencies) =>
+    projectionStore
+      .getThreadRecords(dependencies.parentThreadId, ["subagents"], {
+        subagentIds: dependencies.taskIds,
+      })
+      .pipe(
+        Effect.map(({ subagents }) => {
+          if (
+            subagents.length !== dependencies.taskIds.length ||
+            subagents.some(
+              (task) => task.status !== "completed" && !isOrchestrationV2WorkActive(task.status),
+            )
+          )
+            return "failed" as const;
+          return subagents.every((task) => task.status === "completed") ? "ready" : "waiting";
+        }),
+      );
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
       threadId: ThreadId,
@@ -2727,6 +2746,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
       const teamRunId = storedQueuedRun.agentTeamWorkerOfRunId;
       const team = storedQueuedRun.agentTeam;
+      const dependencies = storedQueuedRun.agentTeamWorkerDependencies;
+      if (dependencies !== undefined) {
+        const state = yield* agentTeamDependencyState(dependencies);
+        if (state === "waiting") return;
+        if (state === "failed")
+          return yield* failQueuedRunStart(
+            threadId,
+            "A task dependency failed or was stopped.",
+            storedQueuedRun.id,
+          );
+      }
       if (teamRunId !== undefined && team?.profile.maxParallelWorkers !== undefined) {
         const workers = yield* projectionStore.getAgentTeamWorkerQueue(teamRunId, threadId);
         if (
@@ -7713,6 +7743,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     inheritedTeam?: AgentTeamRunSnapshot,
+    workerDependencies?: AgentTeamWorkerDependencies,
   ) {
     const teamId =
       request.guestMessageId === undefined ? request.context?.agentTeamProfileId : undefined;
@@ -7818,14 +7849,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (continuedTeamRunId === undefined
         ? undefined
         : projection.runs.find((run) => run.id === continuedTeamRunId)?.agentTeam);
-    const agentTeamWorkerOfRunId =
-      childTeam?.profile.maxParallelWorkers === undefined ? undefined : childTeam.rootRunId;
+    const agentTeamWorkerOfRunId = childTeam?.rootRunId;
+    const dependencies =
+      workerDependencies ??
+      (childTeam === undefined
+        ? undefined
+        : projection.runs.find((run) => run.agentTeamWorkerDependencies !== undefined)
+            ?.agentTeamWorkerDependencies);
     const waitsForTeamSlot = agentTeamWorkerOfRunId !== undefined;
     const teamRunMetadata = (runId: RunId) => ({
       ...(agentTeam === undefined
         ? {}
         : { agentTeam: { ...agentTeam, rootRunId: agentTeam.rootRunId ?? runId } }),
       ...(agentTeamWorkerOfRunId === undefined ? {} : { agentTeamWorkerOfRunId }),
+      ...(dependencies === undefined ? {} : { agentTeamWorkerDependencies: dependencies }),
     });
     const activeProviderInstanceId = projection.providerThreads.find(
       (candidate) => candidate.id === projection.thread.activeProviderThreadId,
@@ -10645,6 +10682,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "The worker provider instance and model must be listed in this run's agent team.",
         });
       }
+      const parentTeam = parentRun.agentTeam;
+      const teamRunId = parentTeam?.rootRunId ?? parentRun.id;
+      const dependencies = [...new Set(command.dependsOn)];
+      if (dependencies.length > 0) {
+        const dependencyError = (cause: string) =>
+          new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause,
+          });
+        if (parentTeam === undefined) {
+          return yield* dependencyError("Task dependencies require a local named agent team.");
+        }
+        const { subagents } = yield* projectionStore
+          .getThreadRecords(command.parentThreadId, ["subagents"], {
+            subagentIds: dependencies,
+          })
+          .pipe(mapDispatchError(command));
+        const { runs } = yield* projectionStore
+          .getThreadRecords(command.parentThreadId, ["runs"], {
+            runIds: subagents.flatMap((task) => (task.runId === null ? [] : [task.runId])),
+          })
+          .pipe(mapDispatchError(command));
+        const teamParentRunIds = new Set(
+          runs
+            .filter(
+              (run) =>
+                run.agentTeam !== undefined && (run.agentTeam.rootRunId ?? run.id) === teamRunId,
+            )
+            .map((run) => run.id),
+        );
+        if (
+          subagents.length !== dependencies.length ||
+          subagents.some(
+            (task) =>
+              task.origin !== "app_owned" ||
+              task.childThreadId === null ||
+              task.runId === null ||
+              !teamParentRunIds.has(task.runId),
+          )
+        ) {
+          return yield* dependencyError(
+            "Dependencies must be earlier tasks delegated by this thread for the same named team task.",
+          );
+        }
+      }
       const parentNode = parentProjection.nodes.find(
         (candidate) => candidate.id === command.parentNodeId,
       );
@@ -10829,14 +10912,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
       } satisfies Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
-      const parentTeam = parentRun.agentTeam;
       yield* dispatchMessage(
         childMessageCommand,
         events,
         effects,
-        parentTeam === undefined
+        parentTeam === undefined ? undefined : { ...parentTeam, rootRunId: teamRunId },
+        dependencies.length === 0
           ? undefined
-          : { ...parentTeam, rootRunId: parentTeam.rootRunId ?? parentRun.id },
+          : { parentThreadId: command.parentThreadId, taskIds: dependencies },
       );
 
       const childProjection = yield* getProjectionWithPendingEvents(childThreadId, events);
@@ -12956,6 +13039,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Queued run ${command.queuedRunId} is not queued.`,
+      });
+    }
+    const dependencies = queuedRun.agentTeamWorkerDependencies;
+    if (
+      dependencies !== undefined &&
+      (yield* agentTeamDependencyState(dependencies).pipe(mapDispatchError(command))) !== "ready"
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This worker is waiting for its task dependencies to complete.",
       });
     }
     const queuedRootNode =
@@ -18143,6 +18237,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // Projections already contain historical terminals; replaying them delays startup queue promotion with database size.
   const terminalEventsAfterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
   const teamQueueReactions = yield* KeyedLock.makeRunner<RunId>();
+  const wakeAgentTeamQueue = (teamRunId: RunId, threadId: ThreadId) =>
+    teamQueueReactions.run(
+      teamRunId,
+      drainAgentTeamQueue(teamRunId, threadId).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to drain the agent team worker queue", { teamRunId, cause }),
+        ),
+      ),
+    );
   yield* Stream.merge(
     eventSink.stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.created" }),
     eventSink.stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.updated" }),
@@ -18151,22 +18254,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (event.type !== "run.created" && event.type !== "run.updated") return Effect.void;
       const run = event.payload;
       const teamRunId = run.agentTeamWorkerOfRunId;
-      if (
-        teamRunId === undefined ||
-        (run.status !== "queued" && delegatedTaskTerminalStatus(run.status) === null)
-      )
-        return Effect.void;
-      return teamQueueReactions.run(
-        teamRunId,
-        drainAgentTeamQueue(teamRunId, run.threadId).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Failed to drain the agent team worker queue", { teamRunId, cause }),
-          ),
-        ),
-      );
+      return teamRunId !== undefined &&
+        (run.status === "queued" || delegatedTaskTerminalStatus(run.status) !== null)
+        ? wakeAgentTeamQueue(teamRunId, run.threadId)
+        : Effect.void;
     }),
     Effect.forkScoped,
   );
+  yield* eventSink
+    .stream({ afterSequence: terminalEventsAfterSequence, eventType: "subagent.updated" })
+    .pipe(
+      Stream.runForEach(
+        Effect.fnUntraced(
+          function* ({ event }: OrchestrationV2StoredEvent) {
+            if (
+              event.type !== "subagent.updated" ||
+              isOrchestrationV2WorkActive(event.payload.status) ||
+              event.payload.origin !== "app_owned"
+            )
+              return;
+            const { threadId, runId } = event.payload;
+            if (runId === null) return;
+            const parent = yield* projectionStore.getRun(threadId, runId);
+            if (parent?.agentTeam !== undefined)
+              yield* wakeAgentTeamQueue(parent.agentTeam.rootRunId ?? parent.id, threadId);
+          },
+          (effect) =>
+            effect.pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to wake agent team dependents", { cause }),
+              ),
+            ),
+        ),
+      ),
+      Effect.forkScoped,
+    );
   // Filter run updates before buffering so blocked queue promotion does not retain unrelated tool bodies.
   yield* eventSink
     .stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.updated" })

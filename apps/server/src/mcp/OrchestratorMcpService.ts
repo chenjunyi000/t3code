@@ -3041,6 +3041,12 @@ const make = Effect.gen(function* () {
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
+        if ((input.dependsOn?.length ?? 0) > 0) {
+          return yield* failure(
+            "invalid_request",
+            "Task dependencies require a local named agent team.",
+          );
+        }
         const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
         const parentRun =
           ThreadManagementService.latestActiveRun(parent) ??
@@ -3211,6 +3217,7 @@ const make = Effect.gen(function* () {
               runtimeMode,
               interactionMode,
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+              ...(input.dependsOn === undefined ? {} : { dependsOn: input.dependsOn }),
               // Async delegations wake the parent on every child terminal; wait
               // delegations deliver through the blocking tool call until `awaitTask`
               // gives up the wait (timeout, cancelled call) and upgrades the wake.

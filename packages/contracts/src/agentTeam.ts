@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { RunId, TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
+import { NodeId, RunId, ThreadId, TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 
 export const AgentTeamProfileId = Schema.String.check(
@@ -39,6 +39,14 @@ export const AgentTeamRunSnapshot = Schema.Struct({
   rootRunId: Schema.optionalKey(RunId),
 });
 export type AgentTeamRunSnapshot = typeof AgentTeamRunSnapshot.Type;
+
+export const AgentTeamDependencyIds = Schema.Array(NodeId);
+
+export const AgentTeamWorkerDependencies = Schema.Struct({
+  parentThreadId: ThreadId,
+  taskIds: AgentTeamDependencyIds,
+});
+export type AgentTeamWorkerDependencies = typeof AgentTeamWorkerDependencies.Type;
 
 export function isAgentTeamWorkerAllowed(
   snapshot: AgentTeamRunSnapshot,
