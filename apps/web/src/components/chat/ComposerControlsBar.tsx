@@ -3,9 +3,10 @@ import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { type AppModelOption } from "../../modelSelection";
 import { useGT, useMessages } from "gt-react";
-import { CircleAlertIcon, UsersRoundIcon } from "lucide-react";
+import { CircleAlertIcon } from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
+import { ComposerAgentTeams } from "./ComposerAgentTeams";
 import { ComposerCodexAccounts } from "./ComposerCodexAccounts";
 import {
   ComposerFooterModeControls,
@@ -32,7 +33,6 @@ import {
 } from "./ComposerModelEffort";
 import type { useComposerProviderModel } from "./useComposerProviderModel";
 import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
-import { toggleTeamTaskBrief } from "./teamBrief";
 
 /**
  * The composer footer controls: the model picker (which also holds effort, speed and
@@ -274,17 +274,20 @@ export function ComposerControlsBar(props: {
     <>
       {composerModelPicker}
       {!composerControlsHidden ? (
-        <ComposerControl
+        <ComposerAgentTeams
+          key={`teams:${environmentId}`}
+          environmentId={environmentId}
+          entries={providerInstanceEntries}
+          models={modelOptionsByInstance}
+          selection={selectedModelSelection}
           size={controlSize}
-          className="shrink-0"
-          disabled={isSendBusy || !props.canInsertTeamTaskBrief}
-          aria-pressed={props.teamTaskBriefActive}
-          title={gt`Add or remove team instructions in this draft`}
-          onClick={() => onPromptEdit(toggleTeamTaskBrief)}
-        >
-          <UsersRoundIcon className="size-4" />
-          <span>{gt`Team task`}</span>
-        </ComposerControl>
+          disabled={providerCatalogPending || isSendBusy}
+          briefActive={props.teamTaskBriefActive}
+          canApply={props.canInsertTeamTaskBrief}
+          getModelDisabledReason={getModelDisabledReason}
+          onSelectLead={onProviderModelSelect}
+          onPromptEdit={onPromptEdit}
+        />
       ) : null}
       {selectedProvider === "codex" && codexAccounts.length > 0 && !composerControlsHidden ? (
         <ComposerCodexAccounts

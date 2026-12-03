@@ -21967,5 +21967,20 @@
   "f2f23e07cf6ed0fc": "Switch account",
   "e0673a3b6b1f9cc9": ["Use this credit on ", ["accountLabel"], "? ", ["details"]],
   "792d477ae0beaf14": "Add or remove team instructions in this draft",
-  "c7e5a58bbf143cd4": "Team task"
+  "c7e5a58bbf143cd4": "Team task",
+  "2cdf83d0b4a07746": "Save team profile",
+  "630282b8984dc96b": "Add worker model",
+  "51b7a4502718bb66": "Unlimited",
+  "2cfc335ccdaeec6f": "Remove team instructions",
+  "8c1f8fbb9291c134": "Use automatic team",
+  "05d434eddc3a2b4a": "Agent teams",
+  "644a62bfc428b594": "Team name",
+  "e91c5ab7d2620230": "Lead model",
+  "cf4db17550a706de": "Worker models",
+  "a3107bdd05b12fae": "Parallel worker limit",
+  "cf8cf83f3bf10db4": "Lead guidance",
+  "b829a0ab13341c53": "Save team profile",
+  "4c413acfd2ee6288": "Use team",
+  "aba29e77e52bca46": "Delete",
+  "08a475d59d367320": "New team"
 }
