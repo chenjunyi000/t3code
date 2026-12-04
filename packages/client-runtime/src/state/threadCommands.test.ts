@@ -1,5 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   CommandId,
   RuntimeRequestId,
   EnvironmentId,
@@ -9,6 +12,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  type AuthSessionState,
   type OrchestrationV2Command,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
@@ -28,7 +32,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { RpcClientError } from "effect/rpc";
 import * as Socket from "effect/socket/Socket";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import {
@@ -45,6 +49,14 @@ import {
 import type { EnvironmentShellState, EnvironmentShellStatus } from "./shell.ts";
 import { createThreadEnvironmentAtoms } from "./threadCommands.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
+
+vi.mock("./session.ts", () => ({
+  createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessionStates }),
+}));
+
+const sessionStates = Atom.family((_environmentId: EnvironmentId) =>
+  Atom.make<AsyncResult.AsyncResult<AuthSessionState, never>>(AsyncResult.initial()),
+);
 
 const ENVIRONMENT_ID = EnvironmentId.make("remote");
 const THREAD_ID = ThreadId.make("thread");
@@ -218,6 +230,57 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
     connectionFollowed,
   };
 });
+
+it.effect.each([
+  { type: "agent-team.pause", key: "pauseAgentTeam" },
+  { type: "agent-team.resume", key: "resumeAgentTeam" },
+] as const)("requires orchestration operate permission for $type", ({ type, key }) =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness();
+    const sessionAtom = sessionStates(ENVIRONMENT_ID);
+    yield* AtomRegistry.mount(h.registry, sessionAtom);
+    const action = h.commands[key];
+    const permission = action.permissionAtom(ENVIRONMENT_ID);
+    const target = {
+      environmentId: ENVIRONMENT_ID,
+      input: { threadId: THREAD_ID, rootRunId: RunId.make("team-root"), expectedGeneration: 7 },
+    };
+    const setGrant = (
+      scope: typeof AuthOrchestrationOperateScope | typeof AuthOrchestrationReadScope,
+    ) =>
+      h.registry.set(
+        sessionAtom,
+        AsyncResult.success({
+          authenticated: true,
+          auth: {
+            policy: "remote-reachable",
+            bootstrapMethods: [],
+            sessionMethods: [],
+            sessionCookieName: "test",
+          },
+          scopes: [scope],
+          permissions: [scope],
+        }),
+      );
+
+    setGrant(AuthOrchestrationReadScope);
+    expect(h.registry.get(permission)).toBe(false);
+    const denied = yield* Effect.flip(action.run(h.registry, target));
+    expect(denied).toMatchObject({
+      _tag: "EnvironmentAuthorizationError",
+      requiredScope: AuthOrchestrationOperateScope,
+    });
+    expect(yield* Queue.size(h.requests)).toBe(0);
+
+    setGrant(AuthOrchestrationOperateScope);
+    expect(h.registry.get(permission)).toBe(true);
+    const running = yield* Effect.forkChild(action.run(h.registry, target));
+    const { command, reply } = yield* Queue.take(h.requests);
+    expect(command).toMatchObject({ type, ...target.input });
+    yield* Deferred.succeed(reply, { sequence: 1 });
+    expect(yield* Fiber.join(running)).toEqual({ sequence: 1 });
+  }),
+);
 
 describe("history loading", () => {
   it.effect("sends a message on the thread while earlier history is loading", () =>

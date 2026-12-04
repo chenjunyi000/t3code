@@ -11,6 +11,7 @@ export type AgentTeamProfileId = typeof AgentTeamProfileId.Type;
 export const AgentTeamProfile = Schema.Struct({
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
   lead: ModelSelection,
+  routingPolicy: Schema.optionalKey(Schema.Literal("available")),
   workers: Schema.Array(ModelSelection)
     .check(Schema.isMinLength(1), Schema.isMaxLength(24))
     .check(
@@ -40,6 +41,13 @@ export const AgentTeamRunSnapshot = Schema.Struct({
 });
 export type AgentTeamRunSnapshot = typeof AgentTeamRunSnapshot.Type;
 
+/** Stored on the lead's original run. Older team roots start at generation zero. */
+export const AgentTeamLifecycle = Schema.Struct({
+  status: Schema.Literals(["running", "paused", "interrupted"]),
+  generation: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type AgentTeamLifecycle = typeof AgentTeamLifecycle.Type;
+
 export const AgentTeamDependencyIds = Schema.Array(NodeId);
 
 export const AgentTeamWorkerDependencies = Schema.Struct({
@@ -47,6 +55,55 @@ export const AgentTeamWorkerDependencies = Schema.Struct({
   taskIds: AgentTeamDependencyIds,
 });
 export type AgentTeamWorkerDependencies = typeof AgentTeamWorkerDependencies.Type;
+
+export const AgentTeamFilePaths = Schema.Array(
+  Schema.String.check(
+    Schema.makeFilter((path) => {
+      const relative = path.replace(/\/$/u, "");
+      return (
+        (!/[\\:*?\0]/u.test(relative) &&
+          relative.split("/").every((part) => part !== "" && part !== "." && part !== "..")) ||
+        "Use relative file or directory paths without wildcards."
+      );
+    }),
+  ),
+);
+
+export const AgentTeamWorkerScope = Schema.Struct({
+  files: AgentTeamFilePaths,
+  readOnly: Schema.Boolean,
+  parentThreadId: ThreadId,
+  workspaceKey: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type AgentTeamWorkerScope = typeof AgentTeamWorkerScope.Type;
+
+function containsScopePath(scope: string, path: string): boolean {
+  const root = scope.replace(/\/$/u, "");
+  return path.replace(/\/$/u, "") === root || path.startsWith(`${root}/`);
+}
+
+export function agentTeamScopeAllowsChild(
+  parent: AgentTeamWorkerScope,
+  child: AgentTeamWorkerScope,
+): boolean {
+  if (child.readOnly) return true;
+  if (parent.readOnly) return false;
+  if (parent.files.length === 0) return true;
+  return (
+    child.files.length > 0 &&
+    child.files.every((path) => parent.files.some((scope) => containsScopePath(scope, path)))
+  );
+}
+
+export function agentTeamScopesOverlap(a: AgentTeamWorkerScope, b: AgentTeamWorkerScope): boolean {
+  if (a.readOnly || b.readOnly) return false;
+  if (a.files.length === 0 || b.files.length === 0) return true;
+  const aPaths = a.files.map((path) => path.toLowerCase());
+  const bPaths = b.files.map((path) => path.toLowerCase());
+  return aPaths.some((left) =>
+    bPaths.some((right) => containsScopePath(left, right) || containsScopePath(right, left)),
+  );
+}
 
 export function isAgentTeamWorkerAllowed(
   snapshot: AgentTeamRunSnapshot,

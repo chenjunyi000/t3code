@@ -13,10 +13,42 @@ const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegat
 const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWaitResult);
 
 describe("orchestrator MCP contracts", () => {
+  it("accepts optional nonblank team assignment keys", () => {
+    const task = "Review the route.";
+    expect(decodeDelegateTaskInput({ task }).assignmentKey).toBeUndefined();
+    expect(decodeDelegateTaskInput({ task, assignmentKey: " review " }).assignmentKey).toBe(
+      "review",
+    );
+    for (const assignmentKey of [" ", "k".repeat(257), null, 1]) {
+      expect(() => decodeDelegateTaskInput({ task, assignmentKey })).toThrow();
+    }
+  });
+
+  it("decodes explicit failed team worker replacements", () => {
+    const task = "Redo the route review.";
+    const taskId = "node-review";
+    expect(decodeDelegateTaskInput({ task, replacement: { taskId } }).replacement).toEqual({
+      taskId,
+    });
+    expect(
+      decodeDelegateTaskInput({ task, replacement: { taskId, failedReview: true } }).replacement,
+    ).toEqual({ taskId, failedReview: true });
+    expect(() => decodeDelegateTaskInput({ task, replacement: { failedReview: true } })).toThrow();
+  });
+
   it("decodes task IDs for team dependencies", () => {
     const task = "Apply the review findings.";
     const dependsOn = ["node-review", "node-verify"];
     expect(decodeDelegateTaskInput({ task, dependsOn }).dependsOn).toEqual(dependsOn);
+  });
+
+  it("accepts literal relative team scopes and rejects traversal and globs", () => {
+    const task = "Review the route.";
+    const files = ["src/app/[slug]/page.tsx", "docs/"];
+    expect(decodeDelegateTaskInput({ task, files, readOnly: true }).files).toEqual(files);
+    for (const path of ["../src", "C:/project", "src\\child", "src/*.ts", "src//folder"]) {
+      expect(() => decodeDelegateTaskInput({ task, files: [path] })).toThrow();
+    }
   });
 
   it("preserves Unicode whitespace in thread import branch names", () => {

@@ -1,4 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
+import {
+  isAgentTeamResumeAwaitingProvider,
+  type PauseAgentTeamInput,
+} from "@t3tools/client-runtime/operations";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
@@ -14,6 +18,7 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
+import { selectThreadTeamRun } from "@t3tools/client-runtime/state/threads";
 import {
   deriveThreadRelationshipGraph,
   immediateThreadRelationships,
@@ -536,6 +541,85 @@ function DelegatedFromRow(props: {
   );
 }
 
+function AgentTeamLifecycleControl({
+  action,
+  environmentId,
+  input,
+  settling,
+}: {
+  readonly action: "pause" | "resume";
+  readonly environmentId: EnvironmentId;
+  readonly input: PauseAgentTeamInput;
+  readonly settling: boolean;
+}) {
+  const gt = useGT();
+  const pausing = action === "pause";
+  const command = pausing ? threadEnvironment.pauseAgentTeam : threadEnvironment.resumeAgentTeam;
+  const allowed = useAtomValue(command.permissionAtom(environmentId));
+  const runCommand = useAtomCommand(command);
+  const [status, setStatus] = useState<"idle" | "pending" | "submitted" | "settling" | "error">(
+    "idle",
+  );
+  if (!allowed) return null;
+
+  const busy = status === "pending" || status === "submitted";
+  const label =
+    status === "submitted"
+      ? pausing
+        ? gt`Pause requested`
+        : gt`Resume requested`
+      : status === "pending"
+        ? pausing
+          ? gt`Pausing team…`
+          : gt`Resuming team…`
+        : pausing
+          ? gt`Pause team`
+          : gt`Resume team`;
+
+  async function handleAction() {
+    if (busy || settling) return;
+    setStatus("pending");
+    const result = await runCommand({ environmentId, input });
+    setStatus(
+      result._tag === "Success"
+        ? "submitted"
+        : isAgentTeamResumeAwaitingProvider(result.cause)
+          ? "settling"
+          : "error",
+    );
+  }
+
+  const error =
+    status === "settling" && !settling
+      ? gt`Resume was blocked while awaiting provider confirmation. Try again shortly.`
+      : status === "error"
+        ? pausing
+          ? gt`Could not pause team`
+          : gt`Could not resume team`
+        : null;
+
+  return (
+    <>
+      <ThreadDetailsControl
+        size="sm"
+        variant="ghost"
+        part="meta"
+        tone="primary"
+        disabled={busy || settling}
+        aria-busy={busy}
+        onClick={() => void handleAction()}
+      >
+        {label}
+      </ThreadDetailsControl>
+      {error === null ? null : (
+        <p role="alert" className="text-destructive">
+          {error}
+        </p>
+      )}
+    </>
+  );
+}
+
 export function ThreadRelationshipsPanel(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -545,11 +629,19 @@ export function ThreadRelationshipsPanel(props: {
   const gt = useGT();
   const m = useMessages();
   const ref = scopeThreadRef(props.environmentId, props.threadId);
-  const projection = useQuietThreadProjection(ref)?.projection ?? null;
+  const detail = useQuietThreadProjection(ref);
+  const projection = detail?.projection ?? null;
   const providersByEnvironment = useEnvironmentProviders();
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
   const relationshipShells = useThreadRelationshipShells(ref);
   const hiddenKeys = useHiddenThreadKeys();
+  const teamRun = props.showLineage ? selectThreadTeamRun(ref, detail, hiddenKeys) : null;
+  const teamAction =
+    teamRun?.pause != null
+      ? ({ action: "pause", input: teamRun.pause } as const)
+      : teamRun?.resume != null
+        ? ({ action: "resume", input: teamRun.resume } as const)
+        : null;
   const hidingAnywhere = useAnyEnvironmentHiding();
   const allProjects = useProjects();
   const archived = useArchivedThreadSnapshots([props.environmentId]);
@@ -579,7 +671,7 @@ export function ThreadRelationshipsPanel(props: {
   const stopSession = useAtomCommand(threadEnvironment.stopSession);
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
   const stopWorkflowCommand = useAtomCommand(orchestrationEnvironment.stopWorkflow);
-  const canOperateWorkflow = useAtomValue(
+  const canOperate = useAtomValue(
     orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId),
   );
   const [busyAction, setBusyAction] = useState<"merge" | "detach" | null>(null);
@@ -764,7 +856,8 @@ export function ThreadRelationshipsPanel(props: {
 
   const lineageVisible =
     props.showLineage &&
-    (related.length > 0 ||
+    (teamRun !== null ||
+      related.length > 0 ||
       active.length > 0 ||
       previous.length > 0 ||
       runningCount > 0 ||
@@ -917,6 +1010,7 @@ export function ThreadRelationshipsPanel(props: {
     const agent = workflowGroup ? projectedAgent : currentSubagent(projectedAgent, childThread);
     const failed = rowStatus === "failed" || rowStatus === "error";
     const canStop =
+      canOperate &&
       agent &&
       (agent.origin === "app_owned" ||
         (agent.origin === "provider_native" &&
@@ -945,7 +1039,7 @@ export function ThreadRelationshipsPanel(props: {
     const provider = providers?.find((entry) => entry.instanceId === providerInstanceId);
     const providerDriver = provider?.driver ?? agent?.driver;
     const canStopWorkflow =
-      canOperateWorkflow &&
+      canOperate &&
       workflowGroup?.workflow.status === "running" &&
       agent?.origin === "provider_native" &&
       providerDriver === "claudeAgent";
@@ -1160,6 +1254,7 @@ export function ThreadRelationshipsPanel(props: {
           }
           // A lone "Previous agents" row names itself; the heading returns for status or actions.
           showHeading={
+            teamRun !== null ||
             runningCount > 0 ||
             canDetach ||
             related.length > 0 ||
@@ -1194,6 +1289,61 @@ export function ThreadRelationshipsPanel(props: {
             ) : null
           }
         >
+          {teamRun === null ? null : (
+            <div className="space-y-1 px-2.5 pb-2 text-xs text-muted-foreground">
+              <p className="break-words text-sm font-medium text-foreground">
+                {teamRun.snapshot.profile.name}
+              </p>
+              {teamRun.lifecycle?.status === "interrupted" ? (
+                <p role="status">{gt`Team interrupted`}</p>
+              ) : teamRun.lifecycle?.status === "paused" ? (
+                <p role="status">{gt`Team paused`}</p>
+              ) : null}
+              {teamRun.settling ? (
+                <p role="status">{gt`Waiting for the provider to confirm that team turns have ended.`}</p>
+              ) : null}
+              {teamAction === null ? null : (
+                <AgentTeamLifecycleControl
+                  key={JSON.stringify([
+                    threadScopeKey,
+                    teamRun.rootRunId,
+                    teamAction.action,
+                    teamAction.input.expectedGeneration,
+                  ])}
+                  environmentId={props.environmentId}
+                  action={teamAction.action}
+                  input={teamAction.input}
+                  settling={teamRun.settling}
+                />
+              )}
+              <p className="break-words">
+                <T>
+                  Lead · <Var>{teamRun.snapshot.profile.lead.model}</Var>
+                </T>
+              </p>
+              <p>
+                {teamRun.snapshot.profile.maxParallelWorkers === undefined ? (
+                  <T>No team worker limit set</T>
+                ) : (
+                  <T>
+                    Parallel worker limit · <Var>{teamRun.snapshot.profile.maxParallelWorkers}</Var>
+                  </T>
+                )}
+              </p>
+              <p>
+                {teamRun.tasks.length === 0 ? (
+                  <T>No direct delegated tasks to show.</T>
+                ) : (
+                  <T>
+                    Direct tasks: <Var>{teamRun.counts.unfinished}</Var> unfinished,{" "}
+                    <Var>{teamRun.counts.completed}</Var> completed,{" "}
+                    <Var>{teamRun.counts.failed}</Var> failed, <Var>{teamRun.counts.stopped}</Var>{" "}
+                    stopped
+                  </T>
+                )}
+              </p>
+            </div>
+          )}
           {delegatedFrom === undefined ? null : (
             <ThreadLineageRowList hiddenCount={0} onShowMore={() => {}}>
               <DelegatedFromRow

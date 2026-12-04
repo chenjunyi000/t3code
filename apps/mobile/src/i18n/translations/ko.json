@@ -10256,9 +10256,55 @@
   "70bba14fec24ad1c": [["label"], "에서 실행 중인 모든 에이전트가 중지됩니다."],
   "fac83bd7643624dd": [["label"], "을(를) 중지할까요?"],
   "dbdf2bf688ab29ef": "중지",
+  "407c43bac8907caf": "팀을 재개하는 중…",
+  "08f3d56dfdb613f1": "팀 재개",
+  "27fb57946731b648": "팀을 재개할 수 없습니다",
+  "7da016f450140623": "팀이 중단되었습니다",
+  "9502ed1fad717c78": "팀이 일시 중지되었습니다",
   "721cb639ea5ceb9c": "제공자가 관리하는 에이전트입니다. 작업 내용은 대화 기록에 표시됩니다.",
   "80c7d5ba3fa1bc47": "이 에이전트의 스레드를 엽니다",
   "1d6d80b2f96bbc4e": [["label"], "에 있는 이 에이전트 스레드의 읽기 전용 보기를 엽니다"],
+  "aba90723026051d5": [
+    "Lead · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "5d0457319c514b9d": "No team worker limit set",
+  "2e442445539180b9": [
+    "Parallel worker limit · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "24319455c79d0b0c": "No direct delegated tasks to show.",
+  "2b68bd8ca3222459": [
+    "Direct tasks: ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " unfinished,",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " completed, ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    " ",
+    "failed, ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " stopped"
+  ],
   "4c0433f2ec281a32": "이 턴에 에이전트가 없습니다.",
   "f633934087f0e639": "고정됨",
   "ea787f86d6102a07": "활성",
@@ -10312,6 +10358,8 @@
   "9c285087ff3b7120": "작업 편집",
   "2269639b96d04225": "작업을 시작할 수 없습니다",
   "63163a401eaea6cc": "프롬프트는 프로젝트 초안에 보관되었습니다.",
+  "bf1eaad21319e24e": "Team",
+  "135b36e5ec7411f8": "Open team run",
   "ad38faa02e661207": "턴이 중지되었지만 에이전트가 아직 종료되는 중입니다",
   "2340ea100bf80a50": "턴이 중지되었지만 에이전트 프로세스가 계속 실행 중입니다",
   "411fb2e2b165a38c": [
@@ -12010,5 +12058,12 @@
   "0ee67c40e79362f8": "작업 폴더를 찾을 수 없음",
   "2df76011417604dd": "이 대화는 빈 폴더에서 계속됩니다. 대화 기록은 여기에 남습니다.",
   "9ed416604a3e6a5f": "대화 기록은 유지됩니다. 파일은 현재 폴더에 남습니다.",
+  "76b12d7365ba03cc": "Pause requested",
+  "8fed34883e9fee38": "Resume requested",
+  "83e2d5e842b3a1c3": "Pausing team…",
+  "23fbb0ab38543e05": "Pause team",
+  "975cccfde6aa7f7f": "Resume was blocked while awaiting provider confirmation. Try again shortly.",
+  "46d849d45460870b": "Could not pause team",
+  "fca9ffceaceae078": "Waiting for the provider to confirm that team turns have ended.",
   "6837963e9a802a65": "현재 폴더"
 }

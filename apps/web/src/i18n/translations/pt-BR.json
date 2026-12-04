@@ -10546,6 +10546,9 @@
   ],
   "31c8f30f37ec949b": "Delegada de um ambiente vinculado. Conecte-se a ele para abrir a thread principal.",
   "a11ac76703e592b9": ["Abrir o agente principal em ", ["label"]],
+  "407c43bac8907caf": "Retomando a equipe…",
+  "08f3d56dfdb613f1": "Retomar equipe",
+  "27fb57946731b648": "Não foi possível retomar a equipe",
   "2f1833ad03b2c8e2": "Agentes anteriores",
   "a5e8accd9ab1ecdd": "Não foi possível mesclar de volta",
   "23d9cb78e50a71b5": "Não foi possível desconectar a sessão do agente",
@@ -10560,6 +10563,8 @@
   "010274c4de338057": ["Linhagem · ", ["runningCount"], " em execução"],
   "205aebd39280171b": "Linhagem",
   "e9cc11706d0f04d4": "Mais ações da thread",
+  "7da016f450140623": "Equipe interrompida",
+  "9502ed1fad717c78": "Equipe pausada",
   "e570baebc968676c": ["Chats paralelos · ", ["runningSideChats"], " em execução"],
   "f3867dc4375508d8": "Chats paralelos",
   "89dbdb4e59a009c0": [
@@ -10578,6 +10583,48 @@
   ],
   "3237699bd13dd4bb": "Parar subagente",
   "075398ac562d74b0": "Desconectar a sessão do agente",
+  "aba90723026051d5": [
+    "Lead · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "5d0457319c514b9d": "No team worker limit set",
+  "2e442445539180b9": [
+    "Parallel worker limit · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "24319455c79d0b0c": "No direct delegated tasks to show.",
+  "79916b9360f14ac4": [
+    "Direct tasks: ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " unfinished,",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " completed,",
+    " ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    " failed, ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " ",
+    "stopped"
+  ],
   "dc702d4d869058ac": ["Não foi possível adicionar ", ["name"]],
   "e1aa7836151aae97": ["Repositório ", ["name"]],
   "7972b771c0723991": "Não é um repositório Git",
@@ -22287,5 +22334,15 @@
   "4c413acfd2ee6288": "Use team",
   "aba29e77e52bca46": "Delete",
   "08a475d59d367320": "New team",
+  "3ea1e60b3f59b6f9": "Automatically choose worker models",
+  "6ce0ce72e5c4f621": "When enabled, tasks without a specified model use the first usable worker model in list order.",
+  "3b309cc79c2460e9": "You can still specify a worker model.",
+  "76b12d7365ba03cc": "Pause requested",
+  "8fed34883e9fee38": "Resume requested",
+  "83e2d5e842b3a1c3": "Pausing team…",
+  "23fbb0ab38543e05": "Pause team",
+  "975cccfde6aa7f7f": "Resume was blocked while awaiting provider confirmation. Try again shortly.",
+  "46d849d45460870b": "Could not pause team",
+  "fca9ffceaceae078": "Waiting for the provider to confirm that team turns have ended.",
   "a461893698e8e84a": "Choose one lead model before sending a team task."
 }

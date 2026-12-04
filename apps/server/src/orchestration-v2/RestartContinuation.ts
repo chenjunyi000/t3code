@@ -266,6 +266,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
     if (
       !source ||
+      source.agentTeam !== undefined ||
       !(
         isRestartContinuationSource(source, projection.providerTurns) ||
         continuationFailedBeforePrompt(source, projection.providerTurns)

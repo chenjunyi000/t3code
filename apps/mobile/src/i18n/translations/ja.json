@@ -10339,9 +10339,55 @@
   "70bba14fec24ad1c": [["label"], " で実行中のエージェントはすべて停止します。"],
   "fac83bd7643624dd": [["label"], " を停止しますか？"],
   "dbdf2bf688ab29ef": "停止",
+  "407c43bac8907caf": "チームを再開しています…",
+  "08f3d56dfdb613f1": "チームを再開",
+  "27fb57946731b648": "チームを再開できませんでした",
+  "7da016f450140623": "チームが中断されました",
+  "9502ed1fad717c78": "チームが一時停止中です",
   "721cb639ea5ceb9c": "プロバイダーが管理するエージェントです。作業内容はトランスクリプトに表示されます。",
   "80c7d5ba3fa1bc47": "このエージェントのスレッドを開きます",
   "1d6d80b2f96bbc4e": ["このエージェントの ", ["label"], " 上のスレッドを読み取り専用で開きます"],
+  "aba90723026051d5": [
+    "Lead · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "5d0457319c514b9d": "No team worker limit set",
+  "2e442445539180b9": [
+    "Parallel worker limit · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "24319455c79d0b0c": "No direct delegated tasks to show.",
+  "2b68bd8ca3222459": [
+    "Direct tasks: ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " unfinished,",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " completed, ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    " ",
+    "failed, ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " stopped"
+  ],
   "4c0433f2ec281a32": "このターンにエージェントはいません。",
   "f633934087f0e639": "ピン留め済み",
   "ea787f86d6102a07": "アクティブ",
@@ -10395,6 +10441,8 @@
   "9c285087ff3b7120": "タスクを編集",
   "2269639b96d04225": "タスクを開始できませんでした",
   "63163a401eaea6cc": "プロンプトはプロジェクトの下書きに保持されました。",
+  "bf1eaad21319e24e": "Team",
+  "135b36e5ec7411f8": "Open team run",
   "ad38faa02e661207": "ターンは停止しました。エージェントはまだ終了処理中です",
   "2340ea100bf80a50": "ターンは停止しましたが、エージェントのプロセスは実行されたままです",
   "411fb2e2b165a38c": [
@@ -12096,5 +12144,12 @@
   "0ee67c40e79362f8": "作業フォルダーが見つかりません",
   "2df76011417604dd": "このスレッドは空のフォルダーで続きます。会話履歴はここに残ります。",
   "9ed416604a3e6a5f": "会話履歴はスレッドに残ります。ファイルは現在のフォルダーに残ります。",
+  "76b12d7365ba03cc": "Pause requested",
+  "8fed34883e9fee38": "Resume requested",
+  "83e2d5e842b3a1c3": "Pausing team…",
+  "23fbb0ab38543e05": "Pause team",
+  "975cccfde6aa7f7f": "Resume was blocked while awaiting provider confirmation. Try again shortly.",
+  "46d849d45460870b": "Could not pause team",
+  "fca9ffceaceae078": "Waiting for the provider to confirm that team turns have ended.",
   "6837963e9a802a65": "現在のフォルダー"
 }

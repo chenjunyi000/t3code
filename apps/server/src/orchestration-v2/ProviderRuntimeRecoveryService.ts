@@ -441,14 +441,17 @@ export const make = Effect.gen(function* () {
           .map((message) => message.id),
       );
       // A saved user message the provider never accepted stays available through the held queue.
-      const retryableRuns = unstartedRuns.filter((run) =>
-        retryableMessageIds.has(run.userMessageId),
+      const retryableRuns = unstartedRuns.filter(
+        (run) =>
+          retryableMessageIds.has(run.userMessageId) ||
+          (run.agentTeam !== undefined && !bufferedMessageIds.has(run.userMessageId)),
       );
       // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
       const unattendedRuns = continueAfterRestart
         ? unstartedRuns.filter((run) =>
             queuedMessages.some(
               (message) =>
+                run.agentTeam === undefined &&
                 message.id === run.userMessageId &&
                 !retryableMessageIds.has(message.id) &&
                 message.notification === undefined &&
@@ -589,6 +592,8 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
+        // The durable team gate holds these runs across recovery. Keep existing user holds.
+        if (run.agentTeam !== undefined && run.status === "queued") continue;
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),
@@ -600,7 +605,7 @@ export const make = Effect.gen(function* () {
           payload: {
             ...run,
             status: "queued",
-            queueHeld: true,
+            queueHeld: run.agentTeam === undefined || run.queueHeld === true,
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });
@@ -692,6 +697,10 @@ export const make = Effect.gen(function* () {
         });
       }
       for (const run of runs) {
+        const status =
+          run.agentTeam !== undefined && !bufferedMessageIds.has(run.userMessageId)
+            ? "interrupted"
+            : "cancelled";
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -699,7 +708,7 @@ export const make = Effect.gen(function* () {
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+          payload: { ...run, status, queuePosition: null, completedAt: now },
         });
         for (const attempt of projection.attempts.filter(
           (candidate) =>
@@ -1005,13 +1014,15 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationRun =
+      const continuationCandidate =
         continueAfterRestart && trigger === "startup"
           ? restartContinuationRun(
               { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
               now,
             )
           : undefined;
+      const continuationRun =
+        continuationCandidate?.agentTeam === undefined ? continuationCandidate : undefined;
       let processLossCount = 1;
       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
       if (
@@ -1112,6 +1123,34 @@ export const make = Effect.gen(function* () {
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
   ) {
+    // Startup has not admitted commands or started the effect worker. Shutdown has stopped
+    // both the worker and provider sessions before entering reconciliation.
+    yield* Effect.gen(function* () {
+      const roots = yield* projections.getActiveAgentTeamRoots;
+      const now = yield* DateTime.now;
+      for (const root of roots) {
+        const generation = (root.agentTeamLifecycle?.generation ?? 0) + 1;
+        const commandId = CommandId.make(`command:agent-team-interrupted:${root.id}:${generation}`);
+        yield* eventSink.writeWithEffects({
+          events: [
+            {
+              id: yield* ids.allocate.event({ threadId: root.threadId, commandId }),
+              type: "run.updated",
+              threadId: root.threadId,
+              runId: root.id,
+              providerInstanceId: root.providerInstanceId,
+              occurredAt: now,
+              payload: { ...root, agentTeamLifecycle: { status: "interrupted", generation } },
+            },
+          ],
+          effects: [],
+        });
+      }
+    }).pipe(
+      Effect.mapError(
+        (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
+      ),
+    );
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     const threadIds = yield* projections
       .getRecoveryThreadIds("runtime")
@@ -1226,7 +1265,7 @@ export const make = Effect.gen(function* () {
             yield* rewindUnacceptedRuns(projection),
             yield* DateTime.now,
           );
-          if (!run) return;
+          if (!run || run.agentTeam !== undefined) return;
           const commandId = CommandId.make(`command:restart-prepare:${run.id}`);
           yield* eventSink.writeWithEffects({
             commandId,

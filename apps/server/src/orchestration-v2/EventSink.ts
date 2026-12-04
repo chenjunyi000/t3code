@@ -1,6 +1,9 @@
 import {
   CommandId,
+  type EventId,
   type OrchestrationV2Run,
+  OrchestrationV2RunJson,
+  OrchestrationV2RunAttemptJson,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Subagent,
@@ -39,6 +42,11 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+
+const decodeRunAttemptJson = Schema.decodeEffect(
+  Schema.fromJsonString(OrchestrationV2RunAttemptJson),
+);
+const decodeRunJson = Schema.decodeUnknownEffect(Schema.fromJsonString(OrchestrationV2RunJson));
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -145,6 +153,8 @@ export interface EventSinkV2Shape {
     readonly runId: RunId;
     readonly activeAttemptId: RunAttemptId;
     readonly expectedStatus: OrchestrationV2Run["status"];
+    /** A provider start may only be claimed in the generation it read. */
+    readonly agentTeamGeneration?: { readonly rootRunId: RunId; readonly generation: number };
     /** Also refuse while this run interrupt request is stored without its result. */
     readonly unlessInterruptRequested?: {
       readonly requestId: OrchestrationV2TurnItem["id"];
@@ -159,6 +169,14 @@ export interface EventSinkV2Shape {
     },
     EventSinkV2Error
   >;
+  /** Records exact native settlement even if another attempt now owns the run. */
+  readonly settleAgentTeamAttempt: (input: {
+    readonly eventId: EventId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly attemptId: RunAttemptId;
+    readonly providerThreadId: ProviderThreadId;
+  }) => Effect.Effect<void, EventSinkV2Error>;
   /** Commits only if the expected attempt and ordinal still own the provider thread, protecting newer attempts. */
   readonly writeIfProviderThreadOwner: (input: {
     readonly guardPendingUserInputCancellations?: boolean;
@@ -590,6 +608,18 @@ const layerBase: Layer.Layer<
                 storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
               };
             }
+            if (input.agentTeamGeneration !== undefined) {
+              const { rootRunId, generation } = input.agentTeamGeneration;
+              const root = yield* sql`
+                SELECT 1 FROM orchestration_v2_projection_runs
+                WHERE run_id = ${rootRunId}
+                  AND COALESCE(json_extract(payload_json, '$.agentTeamLifecycle.status'), 'running') = 'running'
+                  AND COALESCE(json_extract(payload_json, '$.agentTeamLifecycle.generation'), 0) = ${generation}
+              `;
+              if (root.length === 0) {
+                return { committed: false as const, storedEvents: [] };
+              }
+            }
             if (input.unlessInterruptRequested !== undefined) {
               const { requestId, resultId } = input.unlessInterruptRequested;
               const pending = yield* sql<{ readonly pending: number }>`
@@ -632,6 +662,46 @@ const layerBase: Layer.Layer<
             }),
         );
       },
+    );
+
+    const settleAgentTeamAttempt = Effect.fn("orchestrationV2.EventSink.settleAgentTeamAttempt")(
+      function* (input: Parameters<EventSinkV2Shape["settleAgentTeamAttempt"]>[0]) {
+        yield* commitThenPublish(
+          [input.threadId],
+          Effect.gen(function* () {
+            const rows = yield* sql<{ readonly payload_json: string }>`
+              SELECT payload_json FROM orchestration_v2_projection_run_attempts
+              WHERE attempt_id = ${input.attemptId}
+                AND run_id = ${input.runId}
+                AND thread_id = ${input.threadId}
+                AND provider_thread_id = ${input.providerThreadId}
+                AND json_extract(payload_json, '$.agentTeamNativeSettlement') = 'pending'
+            `;
+            if (rows[0] === undefined) return undefined;
+            const attempt = yield* decodeRunAttemptJson(rows[0].payload_json);
+            const storedEvents = yield* eventStore.append({
+              events: [
+                {
+                  id: input.eventId,
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  providerInstanceId: attempt.providerInstanceId,
+                  occurredAt: yield* DateTime.now,
+                  type: "run-attempt.updated",
+                  payload: { ...attempt, agentTeamNativeSettlement: "settled" },
+                },
+              ],
+            });
+            const outcomes = yield* applyStoredEvents(storedEvents);
+            return { storedEvents, outcomes };
+          }),
+          (result) =>
+            result === undefined
+              ? Effect.void
+              : publishStoredEvents(result.storedEvents, result.outcomes),
+        );
+      },
+      Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
     );
 
     const writeIfProviderThreadOwnerEffect = Effect.fn(
@@ -851,10 +921,32 @@ const layerBase: Layer.Layer<
           }
 
           const runId = input.updateDelegatedCompletionOnlyRunId;
+          const events =
+            input.commandType === "agent-team.pause" || input.commandType === "agent-team.resume"
+              ? yield* Effect.forEach(input.events, (event) =>
+                  Effect.gen(function* () {
+                    if (
+                      event.type !== "run.updated" ||
+                      event.payload.agentTeamLifecycle === undefined
+                    )
+                      return event;
+                    // A provider can finalize the lead while the lifecycle command is planning.
+                    const rows = yield* sql<{ readonly payload_json: string }>`
+                      SELECT payload_json FROM orchestration_v2_projection_runs
+                      WHERE thread_id = ${event.threadId} AND run_id = ${event.payload.id}
+                    `;
+                    const current = yield* decodeRunJson(rows[0]?.payload_json);
+                    return {
+                      ...event,
+                      payload: { ...current, agentTeamLifecycle: event.payload.agentTeamLifecycle },
+                    };
+                  }),
+                )
+              : input.events;
           const normalized = yield* normalizeEvents(
             runId === undefined
-              ? input.events
-              : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
+              ? events
+              : yield* updateDelegatedCompletionOnly(events, (id) => id === runId),
           );
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
@@ -1230,6 +1322,7 @@ const layerBase: Layer.Layer<
               }),
           ),
         ),
+      settleAgentTeamAttempt,
       writeIfProviderThreadOwner: (input) =>
         writeIfProviderThreadOwnerEffect(input).pipe(
           Effect.mapError(

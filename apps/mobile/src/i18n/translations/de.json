@@ -11006,11 +11006,57 @@
   "70bba14fec24ad1c": ["Alle laufenden Agenten in ", ["label"], " werden gestoppt."],
   "fac83bd7643624dd": [["label"], " stoppen?"],
   "dbdf2bf688ab29ef": "Stoppen",
+  "407c43bac8907caf": "Team wird fortgesetzt…",
+  "08f3d56dfdb613f1": "Team fortsetzen",
+  "27fb57946731b648": "Team konnte nicht fortgesetzt werden",
+  "7da016f450140623": "Team unterbrochen",
+  "9502ed1fad717c78": "Team pausiert",
   "721cb639ea5ceb9c": "Vom Anbieter verwalteter Agent. Seine Arbeit erscheint im Transkript.",
   "80c7d5ba3fa1bc47": "Öffnet den Thread dieses Agenten",
   "1d6d80b2f96bbc4e": [
     "Öffnet eine schreibgeschützte Ansicht des Threads dieses Agenten auf ",
     ["label"]
+  ],
+  "aba90723026051d5": [
+    "Lead · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "5d0457319c514b9d": "No team worker limit set",
+  "2e442445539180b9": [
+    "Parallel worker limit · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "24319455c79d0b0c": "No direct delegated tasks to show.",
+  "2b68bd8ca3222459": [
+    "Direct tasks: ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " unfinished,",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " completed, ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    " ",
+    "failed, ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " stopped"
   ],
   "4c0433f2ec281a32": "Keine Agenten in dieser Runde.",
   "f633934087f0e639": "Angeheftet",
@@ -11074,6 +11120,8 @@
   "9c285087ff3b7120": "Aufgabe bearbeiten",
   "2269639b96d04225": "Aufgabe konnte nicht gestartet werden",
   "63163a401eaea6cc": "Dein Prompt wurde im Projektentwurf behalten.",
+  "bf1eaad21319e24e": "Team",
+  "135b36e5ec7411f8": "Open team run",
   "ad38faa02e661207": "Runde gestoppt; der Agent wird noch beendet",
   "2340ea100bf80a50": "Runde gestoppt; der Agentenprozess läuft weiter",
   "411fb2e2b165a38c": [
@@ -12855,5 +12903,12 @@
   "0ee67c40e79362f8": "Arbeitsordner fehlt",
   "2df76011417604dd": "Dieser Thread wird in einem leeren Ordner fortgesetzt. Der Gesprächsverlauf bleibt erhalten.",
   "9ed416604a3e6a5f": "Der Gesprächsverlauf bleibt im Thread. Die Dateien bleiben in ihrem aktuellen Ordner.",
+  "76b12d7365ba03cc": "Pause requested",
+  "8fed34883e9fee38": "Resume requested",
+  "83e2d5e842b3a1c3": "Pausing team…",
+  "23fbb0ab38543e05": "Pause team",
+  "975cccfde6aa7f7f": "Resume was blocked while awaiting provider confirmation. Try again shortly.",
+  "46d849d45460870b": "Could not pause team",
+  "fca9ffceaceae078": "Waiting for the provider to confirm that team turns have ended.",
   "6837963e9a802a65": "Aktueller Ordner"
 }

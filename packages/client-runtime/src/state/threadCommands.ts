@@ -44,6 +44,8 @@ import {
   markThreadUnread,
   mergeThreadBack,
   promoteQueuedRun,
+  pauseAgentTeam,
+  resumeAgentTeam,
   resumeThreadQueue,
   retryWorkspacePreparation,
   linkThreadPullRequest,
@@ -74,6 +76,7 @@ import {
   visitThread,
   watchThreadPullRequest,
 } from "../operations/commands.ts";
+import { createCommandPermissions } from "./commandPermissions.ts";
 import { connectionProjectionPhase } from "../connection/model.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -139,11 +142,30 @@ export function createThreadEnvironmentAtoms<R, E>(
   ) => Atom.Atom<EnvironmentShellState["commandHistory"]>,
 ) {
   const scheduler = createAtomCommandScheduler();
+  // Lifecycle dispatch requires operate, the same scope as stopping a workflow.
+  const teamPermissions = createCommandPermissions(
+    runtime,
+    ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
+  );
   const concurrency = {
     mode: "serial" as const,
     key: ({ environmentId, input }: { environmentId: string; input: { threadId: string } }) =>
       JSON.stringify([environmentId, input.threadId]),
   };
+  const agentTeamCommand = (action: "pause" | "resume") => ({
+    ...createEnvironmentCommand(runtime, {
+      label: `environment-data:commands:thread:${action}-agent-team`,
+      execute: (input: Parameters<typeof pauseAgentTeam>[0], registry, environmentId) =>
+        teamPermissions
+          .authorize(registry, environmentId)
+          .pipe(
+            Effect.andThen(() => (action === "pause" ? pauseAgentTeam : resumeAgentTeam)(input)),
+          ),
+      scheduler,
+      concurrency,
+    }),
+    permissionAtom: teamPermissions.permissionAtom,
+  });
   const loadEarlierHistory = Effect.fn("ThreadCommands.loadEarlierHistory")(function* (
     input: LoadEarlierThreadHistoryInput,
   ) {
@@ -501,6 +523,8 @@ export function createThreadEnvironmentAtoms<R, E>(
           JSON.stringify([environmentId, input.sourceThreadId, input.targetThreadId]),
       },
     }),
+    pauseAgentTeam: agentTeamCommand("pause"),
+    resumeAgentTeam: agentTeamCommand("resume"),
     resumeThreadQueue: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:resume-queue",
       execute: resumeThreadQueue,

@@ -11032,9 +11032,55 @@
   "70bba14fec24ad1c": ["Tous les agents en cours dans ", ["label"], " s’arrêtent."],
   "fac83bd7643624dd": ["Arrêter ", ["label"], " ?"],
   "dbdf2bf688ab29ef": "Arrêter",
+  "407c43bac8907caf": "Reprise de l’équipe…",
+  "08f3d56dfdb613f1": "Reprendre l’équipe",
+  "27fb57946731b648": "Impossible de reprendre l’équipe",
+  "7da016f450140623": "Équipe interrompue",
+  "9502ed1fad717c78": "Équipe en pause",
   "721cb639ea5ceb9c": "Agent géré par le fournisseur. Son travail apparaît dans la transcription.",
   "80c7d5ba3fa1bc47": "Ouvre le fil de cet agent",
   "1d6d80b2f96bbc4e": ["Ouvre une vue en lecture seule du fil de cet agent sur ", ["label"]],
+  "aba90723026051d5": [
+    "Lead · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "5d0457319c514b9d": "No team worker limit set",
+  "2e442445539180b9": [
+    "Parallel worker limit · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "24319455c79d0b0c": "No direct delegated tasks to show.",
+  "2b68bd8ca3222459": [
+    "Direct tasks: ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " unfinished,",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " completed, ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    " ",
+    "failed, ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " stopped"
+  ],
   "4c0433f2ec281a32": "Aucun agent dans ce tour.",
   "f633934087f0e639": "Épinglés",
   "ea787f86d6102a07": "Actifs",
@@ -11089,6 +11135,8 @@
   "9c285087ff3b7120": "Modifier la tâche",
   "2269639b96d04225": "Impossible de démarrer la tâche",
   "63163a401eaea6cc": "Votre prompt a été conservé dans le brouillon du projet.",
+  "bf1eaad21319e24e": "Team",
+  "135b36e5ec7411f8": "Open team run",
   "ad38faa02e661207": "Tour arrêté ; l’agent est encore en train de s’arrêter",
   "2340ea100bf80a50": "Tour arrêté ; le processus de l’agent continue de tourner",
   "411fb2e2b165a38c": [
@@ -12863,5 +12911,12 @@
   "0ee67c40e79362f8": "Dossier de travail introuvable",
   "2df76011417604dd": "Cette conversation continuera dans un dossier vide. Son historique reste ici.",
   "9ed416604a3e6a5f": "L’historique de la conversation est conservé. Les fichiers restent dans leur dossier actuel.",
+  "76b12d7365ba03cc": "Pause requested",
+  "8fed34883e9fee38": "Resume requested",
+  "83e2d5e842b3a1c3": "Pausing team…",
+  "23fbb0ab38543e05": "Pause team",
+  "975cccfde6aa7f7f": "Resume was blocked while awaiting provider confirmation. Try again shortly.",
+  "46d849d45460870b": "Could not pause team",
+  "fca9ffceaceae078": "Waiting for the provider to confirm that team turns have ended.",
   "6837963e9a802a65": "Dossier actuel"
 }

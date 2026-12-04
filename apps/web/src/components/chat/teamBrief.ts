@@ -70,8 +70,14 @@ export function applyNamedTeamTaskBrief(
     profileId,
     name: profile.name,
     workerTargets,
+    routingPolicy: profile.routingPolicy,
     maxParallelWorkers: profile.maxParallelWorkers,
     leadGuidance: profile.leadGuidance,
+    assignmentRules:
+      "Pass files for every delegate_task call. List relative paths the worker may edit. Use [] for the entire checkout. Set readOnly: true for reviews that must not change files, and dependsOn to the earlier task IDs required by this assignment." +
+      (profile.routingPolicy === "available"
+        ? " You may omit target to use the first usable worker in the listed order. To choose a specific worker model, pass its listed target explicitly."
+        : ""),
   });
   const task = prompt.slice(teamBriefLength(prompt));
   return TEAM_TASK_BRIEF + "\n" + PROFILE_LINE + body + (task.length > 0 ? "\n\n" + task : "");

@@ -1,9 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  isAgentTeamResumeAwaitingProvider,
+  type PauseAgentTeamInput,
+} from "@t3tools/client-runtime/operations";
+import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import type { ThreadTurnSubagents } from "@t3tools/client-runtime/state/thread-subagents";
+import { selectThreadTeamRun } from "@t3tools/client-runtime/state/threads";
 import {
   isOrchestrationV2WorkActive,
   type EnvironmentId,
@@ -16,14 +21,20 @@ import { StackActions, useNavigation, type StaticScreenProps } from "@react-navi
 import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
-import { T, useGT, useMessages } from "gt-react-native";
-import { useMemo } from "react";
+import { T, useGT, useMessages, Var } from "gt-react-native";
+import { useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { AppText as Text } from "../../components/ui/AppText";
-import { environmentThreadDetails } from "../../state/threads";
+import { Button } from "../../components/ui/Button";
+import {
+  environmentThreadDetails,
+  environmentThreadShells,
+  threadEnvironment,
+} from "../../state/threads";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { SubagentRow } from "./SubagentRow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { SubagentStopButton } from "./SubagentStopButton";
@@ -44,12 +55,99 @@ type AgentsTarget = { readonly environmentId: EnvironmentId; readonly threadId: 
 const EMPTY_TURN_SUBAGENTS_ATOM = Atom.make<ThreadTurnSubagents | null>(null).pipe(
   Atom.withLabel("mobile-thread-turn-subagents:empty"),
 );
+const EMPTY_THREAD_DETAIL_ATOM = Atom.make(null);
+
+export function useThreadTeamRun(target: AgentsTarget | null) {
+  const detail = useAtomValue(
+    target === null ? EMPTY_THREAD_DETAIL_ATOM : environmentThreadDetails.quietThreadAtom(target),
+  );
+  const hiddenKeys = useAtomValue(environmentThreadShells.hiddenThreadKeysAtom);
+  return useMemo(
+    () => (target === null ? null : selectThreadTeamRun(target, detail, hiddenKeys)),
+    [target, detail, hiddenKeys],
+  );
+}
 
 export function useThreadTurnSubagents(target: AgentsTarget | null): ThreadTurnSubagents | null {
   return useAtomValue(
     target === null
       ? EMPTY_TURN_SUBAGENTS_ATOM
       : environmentThreadDetails.turnSubagentsAtom(target),
+  );
+}
+
+function AgentTeamLifecycleControl({
+  action,
+  environmentId,
+  input,
+  settling,
+}: {
+  readonly action: "pause" | "resume";
+  readonly environmentId: EnvironmentId;
+  readonly input: PauseAgentTeamInput;
+  readonly settling: boolean;
+}) {
+  const gt = useGT();
+  const pausing = action === "pause";
+  const command = pausing ? threadEnvironment.pauseAgentTeam : threadEnvironment.resumeAgentTeam;
+  const allowed = useAtomValue(command.permissionAtom(environmentId));
+  const runCommand = useAtomCommand(command);
+  const [status, setStatus] = useState<"idle" | "pending" | "submitted" | "settling" | "error">(
+    "idle",
+  );
+  if (!allowed) return null;
+
+  const busy = status === "pending" || status === "submitted";
+  const label =
+    status === "submitted"
+      ? pausing
+        ? gt`Pause requested`
+        : gt`Resume requested`
+      : status === "pending"
+        ? pausing
+          ? gt`Pausing team…`
+          : gt`Resuming team…`
+        : pausing
+          ? gt`Pause team`
+          : gt`Resume team`;
+
+  async function handleAction() {
+    if (busy || settling) return;
+    setStatus("pending");
+    const result = await runCommand({ environmentId, input });
+    setStatus(
+      result._tag === "Success"
+        ? "submitted"
+        : isAgentTeamResumeAwaitingProvider(result.cause)
+          ? "settling"
+          : "error",
+    );
+  }
+
+  const error =
+    status === "settling" && !settling
+      ? gt`Resume was blocked while awaiting provider confirmation. Try again shortly.`
+      : status === "error"
+        ? pausing
+          ? gt`Could not pause team`
+          : gt`Could not resume team`
+        : null;
+
+  return (
+    <>
+      <Button
+        size="compact"
+        label={label}
+        disabled={busy || settling}
+        loading={status === "pending"}
+        onPress={() => void handleAction()}
+      />
+      {error === null ? null : (
+        <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
+          {error}
+        </Text>
+      )}
+    </>
   );
 }
 
@@ -62,8 +160,22 @@ export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
   const gt = useGT();
   const messages = useMessages();
   const turn = useThreadTurnSubagents(target);
-  const subagents = turn?.subagents ?? [];
-  const hasLiveAgent = (turn?.liveCount ?? 0) > 0;
+  const teamRun = useThreadTeamRun(target);
+  const teamAction =
+    teamRun?.pause != null
+      ? ({ action: "pause", input: teamRun.pause } as const)
+      : teamRun?.resume != null
+        ? ({ action: "resume", input: teamRun.resume } as const)
+        : null;
+  const subagents = useMemo(() => {
+    const ordinary = turn?.subagents ?? [];
+    if (teamRun === null) return ordinary;
+    const ids = new Set(ordinary.map((task) => task.id));
+    return [...ordinary, ...teamRun.tasks.filter((task) => !ids.has(task.id))];
+  }, [turn, teamRun]);
+  const hasLiveAgent =
+    (turn?.liveCount ?? 0) > 0 ||
+    (teamRun?.tasks.some((agent) => isOrchestrationV2WorkActive(agent.status)) ?? false);
   const workflowGroups = useMemo(
     () =>
       new Map(
@@ -107,10 +219,69 @@ export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
       contentContainerClassName="px-5 pb-6"
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
+      {teamRun === null ? null : (
+        <View className="gap-1 border-b border-border py-3.5">
+          <Text className="text-base font-semibold text-foreground">
+            {teamRun.snapshot.profile.name}
+          </Text>
+          {teamRun.lifecycle?.status === "interrupted" ? (
+            <Text className="text-sm text-foreground-muted">{gt`Team interrupted`}</Text>
+          ) : teamRun.lifecycle?.status === "paused" ? (
+            <Text className="text-sm text-foreground-muted">{gt`Team paused`}</Text>
+          ) : null}
+          {teamRun.settling ? (
+            <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+              {gt`Waiting for the provider to confirm that team turns have ended.`}
+            </Text>
+          ) : null}
+          {teamAction === null ? null : (
+            <AgentTeamLifecycleControl
+              key={JSON.stringify([
+                target.environmentId,
+                target.threadId,
+                teamRun.rootRunId,
+                teamAction.action,
+                teamAction.input.expectedGeneration,
+              ])}
+              environmentId={target.environmentId}
+              action={teamAction.action}
+              input={teamAction.input}
+              settling={teamRun.settling}
+            />
+          )}
+          <Text className="text-sm text-foreground-muted">
+            <T>
+              Lead · <Var>{teamRun.snapshot.profile.lead.model}</Var>
+            </T>
+          </Text>
+          <Text className="text-sm text-foreground-muted">
+            {teamRun.snapshot.profile.maxParallelWorkers === undefined ? (
+              <T>No team worker limit set</T>
+            ) : (
+              <T>
+                Parallel worker limit · <Var>{teamRun.snapshot.profile.maxParallelWorkers}</Var>
+              </T>
+            )}
+          </Text>
+          <Text className="text-sm text-foreground-muted">
+            {teamRun.tasks.length === 0 ? (
+              <T>No direct delegated tasks to show.</T>
+            ) : (
+              <T>
+                Direct tasks: <Var>{teamRun.counts.unfinished}</Var> unfinished,{" "}
+                <Var>{teamRun.counts.completed}</Var> completed, <Var>{teamRun.counts.failed}</Var>{" "}
+                failed, <Var>{teamRun.counts.stopped}</Var> stopped
+              </T>
+            )}
+          </Text>
+        </View>
+      )}
       {subagents.length === 0 ? (
-        <Text className="pt-6 text-center text-sm text-foreground-muted">
-          <T>No agents in this turn.</T>
-        </Text>
+        teamRun === null ? (
+          <Text className="pt-6 text-center text-sm text-foreground-muted">
+            <T>No agents in this turn.</T>
+          </Text>
+        ) : null
       ) : (
         orderAgentsSheetRows(subagents).map((subagent) => {
           const group = workflowGroups.get(subagent.id);

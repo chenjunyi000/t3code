@@ -3132,6 +3132,9 @@ export const layerWithOptions = (
               retry: stalled.retry,
               ...(stalled.startedAt === null ? {} : { retryStartedAt: stalled.startedAt }),
               threadDisposition: event.threadDisposition,
+              ...(event.nativeCompletion === undefined
+                ? {}
+                : { nativeCompletion: event.nativeCompletion }),
               ...(event.retainedRuntimeRequestIds === undefined
                 ? {}
                 : { retainedRuntimeRequestIds: event.retainedRuntimeRequestIds }),

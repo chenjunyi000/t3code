@@ -52,6 +52,100 @@ const EMPTY_THREAD_STRUCTURE_TURN_ITEMS: ReadonlyArray<ThreadStructureVisibleTur
   Object.freeze([]);
 const EMPTY_CHECKPOINT_SUMMARIES: ReadonlyArray<ThreadCheckpointSummary> = Object.freeze([]);
 
+export function selectThreadTeamRun(
+  ref: ScopedThreadRef,
+  detail: EnvironmentThreadStructure | null,
+  hiddenThreadKeys: ReadonlySet<string>,
+) {
+  if (detail?.environmentId !== ref.environmentId || detail.projection.thread.id !== ref.threadId)
+    return null;
+
+  const { runs, subagents } = detail.projection;
+  const localRuns = runs
+    .filter((run) => run.threadId === ref.threadId && run.status !== "rolled_back")
+    .sort((a, b) => a.ordinal - b.ordinal);
+  const run = resolveActiveThreadRun({ runs: localRuns }) ?? localRuns.at(-1);
+  const snapshot = run?.agentTeam;
+  if (run === undefined || snapshot === undefined) return null;
+
+  const rootRunId = snapshot.rootRunId ?? run.id;
+  const root = localRuns.find(
+    (candidate) =>
+      candidate.id === rootRunId &&
+      candidate.agentTeam !== undefined &&
+      (candidate.agentTeam.rootRunId ?? candidate.id) === candidate.id,
+  );
+  const lifecycle =
+    root === undefined
+      ? null
+      : (root.agentTeamLifecycle ?? ({ status: "running", generation: 0 } as const));
+  const thread = detail.projection.thread;
+  const lifecycleInput =
+    lifecycle !== null &&
+    thread.archivedAt === null &&
+    thread.deletedAt === null &&
+    (thread.handoff === undefined || thread.handoff.state === "failed")
+      ? { threadId: ref.threadId, rootRunId, expectedGeneration: lifecycle.generation }
+      : null;
+  const ownerRunIds = new Set(
+    localRuns
+      .filter(
+        (owner) =>
+          owner.agentTeam !== undefined && (owner.agentTeam.rootRunId ?? owner.id) === rootRunId,
+      )
+      .map((owner) => owner.id),
+  );
+  const settling =
+    lifecycle !== null &&
+    lifecycle.status !== "running" &&
+    detail.projection.attempts.some(
+      (attempt) =>
+        ownerRunIds.has(attempt.runId) && attempt.agentTeamNativeSettlement === "pending",
+    );
+  // A projected delegation's runId identifies its parent run in this thread.
+  const tasks = subagents.filter(
+    (task) =>
+      task.origin === "app_owned" &&
+      task.threadId === ref.threadId &&
+      task.runId !== null &&
+      ownerRunIds.has(task.runId) &&
+      task.workflow === undefined &&
+      task.remoteChild === undefined &&
+      task.childThreadId !== null &&
+      !hiddenThreadKeys.has(threadKey({ ...ref, threadId: task.childThreadId })),
+  );
+
+  // A parent task can already be "running" while its child run is still queued.
+  const counts = { unfinished: 0, completed: 0, failed: 0, stopped: 0 };
+  for (const task of tasks) {
+    switch (task.status) {
+      case "completed":
+        counts.completed += 1;
+        break;
+      case "failed":
+        counts.failed += 1;
+        break;
+      case "cancelled":
+      case "interrupted":
+        counts.stopped += 1;
+        break;
+      default:
+        counts.unfinished += 1;
+        break;
+    }
+  }
+  return {
+    rootRunId,
+    snapshot,
+    lifecycle,
+    pause: lifecycle?.status === "running" ? lifecycleInput : null,
+    resume: lifecycle?.status === "running" ? null : lifecycleInput,
+    settling,
+    tasks,
+    counts,
+  };
+}
+
 /**
  * Changes when the agent may have changed the workspace, so file views and host images refresh.
  * File tools are explicit; commands, MCP or dynamic tools and subagents are included because

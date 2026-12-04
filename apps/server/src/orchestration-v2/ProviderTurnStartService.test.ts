@@ -104,9 +104,9 @@ const normalize = (target: string) => {
   }
   return `/${parts.join("/")}`;
 };
-const layerWorktreeLocation = (worktreesDir = managedWorktreesDir) =>
+const layerWorktreeLocation = (worktreesDir = managedWorktreesDir, path?: Path.Path) =>
   Layer.mergeAll(
-    Path.layer,
+    path === undefined ? Path.layer : Layer.succeed(Path.Path, path),
     NodeCrypto.layer,
     Layer.mock(ServerConfig.ServerConfig)({
       worktreesDir,
@@ -673,6 +673,7 @@ function makeLocalCommandHarness(input: {
   readonly workspaceRoot?: string;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
+  readonly path?: Path.Path;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly recreatedBeforeDispatch?: boolean;
   readonly previousNativeSession?: boolean;
@@ -1582,7 +1583,7 @@ function makeLocalCommandHarness(input: {
               };
             }),
         }),
-        layerWorktreeLocation(input.worktreesDir),
+        layerWorktreeLocation(input.worktreesDir, input.path),
         layerNoTaskFolders,
         input.fileSystem === undefined
           ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
@@ -1735,6 +1736,69 @@ const enqueueStart = (
     ]);
     return { storedEffect: outbox.get("effect:failed-start").pipe(Effect.map(Option.getOrThrow)) };
   });
+
+effectIt.effect.each(["before claim", "during launch", "after launch", "no cancellation"] as const)(
+  "handles provider start cancellation: %s",
+  (stage) => {
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      sideChat: { contextRun: "current" },
+    });
+    return Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const { storedEffect } = yield* enqueueStart(harness.projection());
+      const { id, threadId } = yield* storedEffect;
+      const cancelStart = outbox
+        .cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start", "provider-turn.restart"],
+          reason: "The owning run was interrupted.",
+        })
+        .pipe(Effect.tap(outbox.signalCancellations));
+
+      if (stage === "before claim") {
+        harness.interruptRun();
+        expect(yield* cancelStart).toEqual([id]);
+        expect(yield* worker.runOnce()).toBe(false);
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(harness.startTurn).not.toHaveBeenCalled();
+        expect(yield* storedEffect).toMatchObject({ status: "cancelled", attemptCount: 0 });
+        return;
+      }
+
+      if (stage === "during launch") {
+        const entered = yield* Deferred.make<void>();
+        const interrupted = yield* Deferred.make<void>();
+        harness.startTurn.mockReturnValueOnce(
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined).pipe(Effect.asVoid)),
+          ),
+        );
+        const starting = yield* worker.runOnce().pipe(Effect.forkChild);
+        yield* Deferred.await(entered);
+        harness.interruptRun();
+        expect(yield* cancelStart).toEqual([id]);
+        expect(yield* Fiber.join(starting)).toBe(true);
+        expect(yield* Deferred.isDone(interrupted)).toBe(true);
+        expect(harness.projection().runs.at(-1)?.status).toBe("interrupted");
+        expect(yield* storedEffect).toMatchObject({ status: "cancelled", attemptCount: 1 });
+      } else {
+        expect(yield* worker.runOnce()).toBe(true);
+        if (stage === "after launch") {
+          expect(yield* cancelStart).toEqual([]);
+        }
+        expect(harness.projection().runs.at(-1)?.status).toBe("running");
+        expect(yield* storedEffect).toMatchObject({ status: "succeeded", attemptCount: 1 });
+      }
+      expect(harness.startTurn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ attemptId: harness.attemptId }),
+      );
+      expect(yield* worker.runOnce()).toBe(false);
+    }).pipe(Effect.provide(layerStartEffectWorker(harness)));
+  },
+);
 
 effectIt.effect(
   "settles an exhausted start effect without claiming an external turn stopped",
@@ -2309,6 +2373,7 @@ effectIt.effect(
           worktreePath,
           worktreesDir,
           fileSystem,
+          path,
           gitWorkflow,
           failReadsAfterRunning: true,
         });
@@ -2361,6 +2426,7 @@ effectIt.effect("leaves a managed worktree folder without .git that holds user f
       worktreePath,
       worktreesDir,
       fileSystem,
+      path,
       failReadsAfterRunning: true,
     });
     yield* harness.start;
@@ -2389,6 +2455,7 @@ effectIt.effect.each<{ async: boolean; exitCode: number | null; clearFails?: boo
       worktreesDir,
       worktreePath,
       fileSystem,
+      path,
       failReadsAfterRunning: true,
       runSetup: () =>
         withWorkspaceLease(worktreePath, Deferred.succeed(setupStarted, undefined)).pipe(
@@ -2474,6 +2541,7 @@ effectIt.effect("runs setup for a worktree a send recreated before dispatch", ()
       worktreesDir,
       worktreePath,
       fileSystem,
+      path,
       failReadsAfterRunning: true,
       recreatedBeforeDispatch: true,
       runSetup,
@@ -2500,6 +2568,7 @@ effectIt.effect(
         worktreesDir,
         worktreePath,
         fileSystem,
+        path,
         failReadsAfterRunning: true,
       });
       harness.createWorktree.mockImplementationOnce(() => Effect.interrupt);
@@ -2560,6 +2629,7 @@ effectIt.effect("finishes the submodules of a recreation a stopped turn left unf
       worktreesDir,
       worktreePath,
       fileSystem,
+      path,
       failReadsAfterRunning: true,
       runSetup,
     });
@@ -3368,6 +3438,7 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
         worktreePath,
         worktreesDir: workspaceRoot,
         fileSystem,
+        path,
         failReadsAfterRunning: true,
       });
       harness.createWorktree.mockImplementation(() =>

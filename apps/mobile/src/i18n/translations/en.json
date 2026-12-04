@@ -10795,9 +10795,55 @@
   "70bba14fec24ad1c": ["Every running agent in ", ["label"], " stops."],
   "fac83bd7643624dd": ["Stop ", ["label"], "?"],
   "dbdf2bf688ab29ef": "Stop",
+  "407c43bac8907caf": "Resuming team…",
+  "08f3d56dfdb613f1": "Resume team",
+  "27fb57946731b648": "Could not resume team",
+  "7da016f450140623": "Team interrupted",
+  "9502ed1fad717c78": "Team paused",
   "721cb639ea5ceb9c": "Provider-managed agent. Its work appears in the transcript.",
   "80c7d5ba3fa1bc47": "Opens this agent's thread",
   "1d6d80b2f96bbc4e": ["Opens a read-only view of this agent's thread on ", ["label"]],
+  "aba90723026051d5": [
+    "Lead · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "5d0457319c514b9d": "No team worker limit set",
+  "2e442445539180b9": [
+    "Parallel worker limit · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "24319455c79d0b0c": "No direct delegated tasks to show.",
+  "2b68bd8ca3222459": [
+    "Direct tasks: ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " unfinished,",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " completed, ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    " ",
+    "failed, ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " stopped"
+  ],
   "4c0433f2ec281a32": "No agents in this turn.",
   "f633934087f0e639": "Pinned",
   "ea787f86d6102a07": "Active",
@@ -10852,6 +10898,8 @@
   "9c285087ff3b7120": "Edit task",
   "2269639b96d04225": "Could not start task",
   "63163a401eaea6cc": "Your prompt was kept in the project draft.",
+  "bf1eaad21319e24e": "Team",
+  "135b36e5ec7411f8": "Open team run",
   "ad38faa02e661207": "Turn stopped; the agent is still shutting down",
   "2340ea100bf80a50": "Turn stopped; the agent process kept running",
   "411fb2e2b165a38c": [
@@ -12610,5 +12658,12 @@
   "0ee67c40e79362f8": "Workspace folder missing",
   "2df76011417604dd": "This thread will continue in an empty folder. Its conversation stays here.",
   "9ed416604a3e6a5f": "The conversation stays with the thread. Files stay in their current folder.",
+  "76b12d7365ba03cc": "Pause requested",
+  "8fed34883e9fee38": "Resume requested",
+  "83e2d5e842b3a1c3": "Pausing team…",
+  "23fbb0ab38543e05": "Pause team",
+  "975cccfde6aa7f7f": "Resume was blocked while awaiting provider confirmation. Try again shortly.",
+  "46d849d45460870b": "Could not pause team",
+  "fca9ffceaceae078": "Waiting for the provider to confirm that team turns have ended.",
   "6837963e9a802a65": "Current folder"
 }

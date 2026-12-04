@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { AuthMcpClientAccess } from "./auth.ts";
-import { AgentTeamDependencyIds } from "./agentTeam.ts";
+import { AgentTeamDependencyIds, AgentTeamFilePaths } from "./agentTeam.ts";
 import {
   ContextTransferId,
   EnvironmentId,
@@ -41,6 +41,7 @@ import {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
+  OrchestrationV2DelegatedTaskReplacement,
   OrchestrationV2RunStatus,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
@@ -173,12 +174,36 @@ export type OrchestratorMcpTerminalDelegatedTaskStatus =
 
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   task: OrchestratorMcpPrompt,
+  assignmentKey: Schema.optionalKey(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(256)).annotate({
+      description:
+        "Named team only. Choose a stable key for this assignment. Reuse the key and assignment details to retrieve the same task across review turns.",
+    }),
+  ),
+  replacement: Schema.optionalKey(
+    OrchestrationV2DelegatedTaskReplacement.annotate({
+      description:
+        "Named team only. Replace a failed task from this thread in this team. Set failedReview to true to replace a completed task after explicitly rejecting its result. Each assignment allows three attempts including the original. Omit dependsOn to inherit the prior prerequisites. If using assignmentKey, use a new key for the replacement.",
+    }),
+  ),
   // Some providers send the whole target object as JSON text.
   target: Schema.optional(
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  files: Schema.optionalKey(
+    AgentTeamFilePaths.annotate({
+      description:
+        "Required for a named team. Relative files or directories this worker may edit. An empty array reserves its whole checkout for writes, or allows inspection anywhere with readOnly.",
+    }),
+  ),
+  readOnly: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description:
+        "Named team review or research assignment. Do not edit the checkout. Read-only assignments can overlap writers.",
+    }),
+  ),
   dependsOn: Schema.optionalKey(
     AgentTeamDependencyIds.annotate({
       description:
@@ -1110,6 +1135,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "thread_not_interruptible",
       "invalid_request",
       "orchestration_error",
+      "assignment_conflict",
       "thread_credential_required",
       "target_required",
     ]),

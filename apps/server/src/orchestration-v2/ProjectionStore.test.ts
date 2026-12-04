@@ -2,6 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { assert, it, vi } from "@effect/vitest";
 import {
+  AgentTeamProfileId,
   EnvironmentId,
   EventId,
   CommandId,
@@ -12,6 +13,7 @@ import {
   ContextHandoffId,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2Run,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ThreadHistoryPage,
@@ -4424,6 +4426,130 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
       const replaced = yield* projectionStore.getThreadProjection(threadId);
       assert.deepEqual(replaced.providerTurns[0]?.tokenUsage, replacementUsage);
+    }),
+  );
+
+  it.effect("keeps the canonical named-team root in a bounded reload", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const threadId = yield* addRolledBackRecoveryCandidate("team-window");
+      const foreignThreadId = yield* addRolledBackRecoveryCandidate("team-window-foreign");
+      const original = (yield* store.getThreadProjection(threadId)).runs[0]!;
+      const foreign = (yield* store.getThreadProjection(foreignThreadId)).runs[0]!;
+      const team = {
+        profileId: AgentTeamProfileId.make("team_window"),
+        profile: { name: "Window team", lead: modelSelection, workers: [modelSelection] },
+      };
+      const lifecycle = { status: "interrupted", generation: 3 } as const;
+      const writeRun = (run: OrchestrationV2Run, type: "run.created" | "run.updated") =>
+        store.apply({
+          id: EventId.make(`event:team-window:${type}:${run.id}`),
+          type,
+          threadId: run.threadId,
+          runId: run.id,
+          providerInstanceId,
+          occurredAt: now,
+          payload: run,
+        });
+      const root = {
+        ...original,
+        status: "completed" as const,
+        agentTeam: team,
+        agentTeamLifecycle: lifecycle,
+      };
+      yield* writeRun(root, "run.updated");
+      yield* writeRun(
+        { ...foreign, agentTeam: team, agentTeamLifecycle: lifecycle },
+        "run.updated",
+      );
+      const unrelatedId = RunId.make("run:team-window:unrelated");
+      yield* writeRun(
+        {
+          ...root,
+          id: unrelatedId,
+          ordinal: 2,
+          agentTeam: { ...team, rootRunId: unrelatedId },
+        },
+        "run.created",
+      );
+
+      const recentRunIds: RunId[] = [];
+      for (const [index, rootRunId] of [root.id, foreign.id, root.id].entries()) {
+        const runId = RunId.make(`run:team-window:recent:${index}`);
+        const messageId = MessageId.make(`message:team-window:recent:${index}`);
+        const ordinal = index + 3;
+        recentRunIds.push(runId);
+        yield* writeRun(
+          {
+            ...original,
+            id: runId,
+            ordinal,
+            userMessageId: messageId,
+            rootNodeId: null,
+            status: "completed",
+            agentTeam: { ...team, rootRunId },
+          },
+          "run.created",
+        );
+        const itemId = TurnItemId.make(`item:team-window:recent:${index}`);
+        yield* store.apply({
+          id: EventId.make(`event:${itemId}`),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: {
+            id: itemId,
+            threadId,
+            runId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: "Continue team",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            createdBy: "user",
+            creationSource: "web",
+            messageId,
+            inputIntent: "turn_start",
+            text: "Continue team",
+            attachments: [],
+          },
+        });
+      }
+
+      const window = yield* store.getThreadSnapshotWindow(threadId, { rowLimit: 3 });
+      assert.deepEqual(
+        window.projection.turnItems.map((item) => item.runId),
+        recentRunIds,
+      );
+      const snapshot = buildBoundedThreadStreamSnapshot(window);
+      const { projection } = snapshot;
+      assert.deepEqual(
+        projection.runs.map((run) => run.id),
+        [root.id, ...recentRunIds],
+      );
+      assert.strictEqual(projection.runs[0]?.status, "completed");
+      assert.deepEqual(projection.runs[0]?.agentTeamLifecycle, lifecycle);
+      assert.strictEqual(
+        ProjectionStore.threadShellFromProjection(projection).latestRunId,
+        recentRunIds.at(-1),
+      );
+
+      const withoutRoot = buildBoundedThreadStreamSnapshot({
+        ...window,
+        projection: { ...window.projection, runs: window.projection.runs.slice(1) },
+      });
+      assert.strictEqual(snapshot.historyCursor, withoutRoot.historyCursor);
+      assert.strictEqual(snapshot.hasMoreHistory, withoutRoot.hasMoreHistory);
+      assert.strictEqual(snapshot.latestLocalTurnOrdinal, withoutRoot.latestLocalTurnOrdinal);
     }),
   );
 

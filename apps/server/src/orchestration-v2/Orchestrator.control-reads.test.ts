@@ -30,9 +30,12 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -50,9 +53,11 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -77,22 +82,442 @@ const makeTestLayer = (
   wrapProjectionStore?: (
     store: ProjectionStore.ProjectionStoreV2Shape,
   ) => ProjectionStore.ProjectionStoreV2Shape,
+  databaseLayer: Layer.Layer<
+    SqlClient.SqlClient,
+    Layer.Error<ReturnType<typeof SqlitePersistence.layerFromPath>>
+  > = layerDatabase,
 ) =>
   Layer.mergeAll(
-    layerDatabase,
-    ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(layerDatabase)),
-    EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+    databaseLayer,
+    ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(databaseLayer)),
+    EffectOutbox.layer.pipe(Layer.provide(databaseLayer)),
     ProviderReplayHarness.layerWithRegistry(
       { name: "control-reads" },
       ProviderAdapterRegistry.layerFromAdapters([adapter]),
       {
-        databaseLayer: layerDatabase,
+        databaseLayer,
         runEffectWorker: false,
         ...(wrapProjectionStore ? { wrapProjectionStore } : {}),
       },
     ),
   );
 const layerTest = makeTestLayer();
+
+it.effect("reopens interrupted named teams and admits only a current-generation lead resume", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const db = path.join(yield* fs.makeTempDirectoryScoped(), "team-restart.sqlite");
+    const makeRuntime = () =>
+      ProviderRuntimeRecovery.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            makeTestLayer(
+              undefined,
+              SqlitePersistence.layerFromPath(db).pipe(Layer.provide(NodeServices.layer)),
+            ),
+            IdAllocator.layer,
+          ),
+        ),
+      );
+    const profileId = AgentTeamProfileId.make("team_restart");
+    const queuedLead = ThreadId.make("queued-team-lead");
+    const terminalLead = ThreadId.make("terminal-team-lead");
+    const ordinary = ThreadId.make("ordinary-run");
+    const { queuedRootId, terminalRootId, ordinaryRunId, workerThreadId } = yield* Effect.gen(
+      function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          continueThreadsAfterServerUpdate: true,
+          agentTeamProfiles: {
+            [profileId]: { name: "Restart team", lead: modelSelection, workers: [modelSelection] },
+          },
+        });
+        for (const threadId of [queuedLead, terminalLead, ordinary]) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${threadId}`),
+            threadId,
+            projectId: ProjectId.make("project:team-restart"),
+            title: threadId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`start:${threadId}`),
+            threadId,
+            messageId: MessageId.make(`prompt:${threadId}`),
+            text: "Review the project.",
+            ...(threadId === ordinary
+              ? {}
+              : { context: { version: 1, records: [], agentTeamProfileId: profileId } }),
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        }
+        const queuedRoot = (yield* projections.getThreadProjection(queuedLead)).runs[0]!;
+        const terminalRoot = (yield* projections.getThreadProjection(terminalLead)).runs[0]!;
+        const ordinaryRun = (yield* projections.getThreadProjection(ordinary)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("restart-worker"),
+          parentThreadId: terminalLead,
+          parentRunId: terminalRoot.id,
+          parentNodeId: terminalRoot.rootNodeId!,
+          task: "Check the project.",
+          files: ["src"],
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const workerThreadId = (yield* projections.getThreadProjection(terminalLead)).subagents[0]!
+          .childThreadId!;
+        const now = yield* DateTime.now;
+        yield* eventSink.writeWithEffects({
+          events: [
+            {
+              id: EventId.make("queued-only-team"),
+              type: "run.updated",
+              threadId: queuedLead,
+              runId: queuedRoot.id,
+              occurredAt: now,
+              payload: { ...queuedRoot, status: "queued", queueHeld: true },
+            },
+            {
+              id: EventId.make("terminal-team-lead"),
+              type: "run.updated",
+              threadId: terminalLead,
+              runId: terminalRoot.id,
+              occurredAt: now,
+              payload: {
+                ...terminalRoot,
+                status: "completed",
+                completedAt: now,
+                output: { value: { review: "committed" }, submittedAt: DateTime.formatIso(now) },
+              },
+            },
+          ],
+          effects: [],
+        });
+        yield* outbox.cancelUnsettled({
+          threadId: queuedLead,
+          effectTypes: [...EffectOutbox.PROCESS_BOUND_EFFECT_TYPES, "thread-title.generate"],
+          reason: "Fixture has only a queued run",
+        });
+        assert.notInclude(yield* projections.getRecoveryThreadIds("runtime"), queuedLead);
+        return {
+          queuedRootId: queuedRoot.id,
+          terminalRootId: terminalRoot.id,
+          ordinaryRunId: ordinaryRun.id,
+          workerThreadId,
+        };
+      },
+    ).pipe(Effect.provide(makeRuntime()));
+
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      yield* recovery.recover;
+      yield* recovery.recover;
+      for (const rootId of [queuedRootId, terminalRootId]) {
+        assert.deepEqual((yield* projections.getAgentTeamRoot(rootId))?.agentTeamLifecycle, {
+          status: "interrupted",
+          generation: 1,
+        });
+      }
+      yield* orchestrator.recoverDelegatedTasks;
+      assert.equal((yield* projections.getRun(queuedLead, queuedRootId))?.status, "queued");
+      const ordinaryRecovered = yield* projections.getRun(ordinary, ordinaryRunId);
+      assert.equal(ordinaryRecovered?.status, "queued");
+      assert.isTrue(ordinaryRecovered?.queueHeld);
+      assert.isUndefined(ordinaryRecovered?.agentTeamLifecycle);
+      const blocked = yield* orchestrator
+        .dispatch({
+          type: "queued-run.start",
+          commandId: CommandId.make("start-interrupted"),
+          threadId: queuedLead,
+          runId: queuedRootId,
+        })
+        .pipe(Effect.result);
+      assert.isTrue(Result.isFailure(blocked));
+      const wrongOwner = yield* orchestrator
+        .dispatch({
+          type: "agent-team.resume",
+          commandId: CommandId.make("resume-from-worker"),
+          threadId: workerThreadId,
+          rootRunId: terminalRootId,
+          expectedGeneration: 1,
+        })
+        .pipe(Effect.result);
+      assert.isTrue(Result.isFailure(wrongOwner));
+      const resume = {
+        type: "agent-team.resume",
+        threadId: queuedLead,
+        rootRunId: queuedRootId,
+        expectedGeneration: 1,
+      } as const;
+      const ids = [CommandId.make("resume-a"), CommandId.make("resume-b")];
+      const attempts = yield* Effect.forEach(
+        ids,
+        (commandId) => orchestrator.dispatch({ ...resume, commandId }).pipe(Effect.result),
+        { concurrency: 2 },
+      );
+      assert.lengthOf(attempts.filter(Result.isSuccess), 1);
+      const commandId = ids[attempts.findIndex(Result.isSuccess)]!;
+      assert.isTrue((yield* orchestrator.dispatch({ ...resume, commandId })).replayed);
+      assert.deepEqual((yield* projections.getAgentTeamRoot(queuedRootId))?.agentTeamLifecycle, {
+        status: "running",
+        generation: 2,
+      });
+      assert.isTrue((yield* projections.getRun(queuedLead, queuedRootId))?.queueHeld);
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make("start-resumed"),
+        threadId: queuedLead,
+        runId: queuedRootId,
+      });
+      assert.equal((yield* projections.getRun(queuedLead, queuedRootId))?.status, "starting");
+
+      const interruptedTerminalRoot = (yield* projections.getAgentTeamRoot(terminalRootId))!;
+      yield* orchestrator.dispatch({
+        ...resume,
+        commandId: CommandId.make("resume-terminal-lead"),
+        threadId: terminalLead,
+        rootRunId: terminalRootId,
+      });
+      const eventSink = yield* EventSink.EventSinkV2;
+      yield* eventSink.writeWithEffects({
+        events: [
+          {
+            id: EventId.make("late-team-run-update"),
+            type: "run.updated",
+            threadId: terminalLead,
+            runId: terminalRootId,
+            occurredAt: yield* DateTime.now,
+            payload: interruptedTerminalRoot,
+          },
+        ],
+        effects: [],
+      });
+      const terminalRoot = yield* projections.getAgentTeamRoot(terminalRootId);
+      assert.equal(terminalRoot?.status, "completed");
+      assert.deepEqual(terminalRoot?.output?.value, { review: "committed" });
+      assert.deepEqual(terminalRoot?.agentTeamLifecycle, { status: "running", generation: 2 });
+      const staleMessageId = MessageId.make("stale-team-wake");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("stale-team-wake"),
+        threadId: terminalLead,
+        messageId: staleMessageId,
+        text: "A wake from before the restart",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+        delegatedCompletion: {
+          parentRunId: terminalRootId,
+          generation: 1,
+          taskIds: [],
+          teamGeneration: 0,
+        },
+      });
+      assert.isFalse(
+        (yield* projections.getThreadProjection(terminalLead)).messages.some(
+          (message) => message.id === staleMessageId,
+        ),
+      );
+    }).pipe(Effect.provide(makeRuntime()));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("pauses a named team once and gates resume on persisted native settlement", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const profileId = AgentTeamProfileId.make("team_live_pause");
+    yield* settings.updateSettings({
+      agentTeamProfiles: {
+        [profileId]: { name: "Pause team", lead: modelSelection, workers: [modelSelection] },
+      },
+    });
+    const threadId = ThreadId.make("pause-lead");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-pause-lead"),
+      threadId,
+      projectId: ProjectId.make("project:pause"),
+      title: "Pause lead",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-pause-lead"),
+      threadId,
+      messageId: MessageId.make("message:pause-lead"),
+      text: "Review the project.",
+      context: { version: 1, records: [], agentTeamProfileId: profileId },
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const lead = yield* projections.getThreadProjection(threadId);
+    const root = lead.runs[0]!;
+    const attempt = lead.attempts.find(({ id }) => id === root.activeAttemptId)!;
+    const pause = {
+      type: "agent-team.pause",
+      commandId: CommandId.make("pause-team"),
+      threadId,
+      rootRunId: root.id,
+      expectedGeneration: 0,
+    } as const;
+    const now = yield* DateTime.now;
+    // A prior attempt can have a locally committed failure while its native outcome is unknown.
+    const prior = {
+      ...attempt,
+      id: RunAttemptId.make("attempt:prior-pause-lead"),
+      attemptOrdinal: attempt.attemptOrdinal + 1,
+    };
+    const writePrior = (id: string, settlement?: "pending" | "settled") =>
+      sink.write({
+        events: [
+          {
+            id: EventId.make(id),
+            type: "run-attempt.updated",
+            threadId,
+            runId: root.id,
+            occurredAt: now,
+            payload: {
+              ...prior,
+              status: "failed",
+              ...(settlement === undefined ? {} : { agentTeamNativeSettlement: settlement }),
+            },
+          },
+        ],
+      });
+    yield* writePrior("ambiguous-start", "pending");
+    yield* orchestrator.dispatch(pause);
+    assert.isTrue((yield* orchestrator.dispatch(pause)).replayed);
+    assert.deepEqual((yield* projections.getAgentTeamRoot(root.id))?.agentTeamLifecycle, {
+      status: "paused",
+      generation: 1,
+    });
+    const claim = yield* sink.writeIfRunCurrent({
+      threadId,
+      runId: root.id,
+      expectedStatus: "starting",
+      activeAttemptId: attempt.id,
+      agentTeamGeneration: { rootRunId: root.id, generation: 0 },
+      events: [],
+    });
+    assert.isFalse(claim.committed);
+    const resume = {
+      type: "agent-team.resume",
+      threadId,
+      rootRunId: root.id,
+      expectedGeneration: 1,
+    } as const;
+    yield* writePrior("synthetic-failure");
+    assert.isTrue(
+      Result.isFailure(
+        yield* orchestrator
+          .dispatch({
+            ...resume,
+            commandId: CommandId.make("resume-too-early"),
+          })
+          .pipe(Effect.result),
+      ),
+    );
+    yield* sink.settleAgentTeamAttempt({
+      eventId: EventId.make("exact-settlement"),
+      threadId,
+      runId: root.id,
+      attemptId: prior.id,
+      providerThreadId: prior.providerThreadId,
+    });
+    yield* writePrior("stale-pending-update", "pending");
+    const commandId = CommandId.make("resume-after-settlement");
+    yield* orchestrator.dispatch({ ...resume, commandId });
+    assert.isTrue((yield* orchestrator.dispatch({ ...resume, commandId })).replayed);
+    assert.deepEqual((yield* projections.getAgentTeamRoot(root.id))?.agentTeamLifecycle, {
+      status: "running",
+      generation: 2,
+    });
+    assert.isTrue(
+      Option.isSome(
+        yield* outbox.get("effect:resume-after-settlement:provider-turn.start:" + root.id),
+      ),
+    );
+    const heldLead = {
+      ...(yield* projections.getRun(threadId, root.id))!,
+      status: "queued",
+      queueHeld: true,
+      output: { value: { retained: true }, submittedAt: DateTime.formatIso(now) },
+    } satisfies OrchestrationV2Run;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("held-team-lead"),
+          type: "run.updated",
+          threadId,
+          runId: root.id,
+          occurredAt: now,
+          payload: heldLead,
+        },
+      ],
+    });
+    yield* orchestrator.dispatch({
+      ...pause,
+      commandId: CommandId.make("pause-queued-team"),
+      expectedGeneration: 2,
+    });
+    assert.isTrue(
+      Result.isFailure(
+        yield* orchestrator
+          .dispatch({
+            type: "queued-run.start",
+            commandId: CommandId.make("queued-team-cannot-start"),
+            threadId,
+            runId: root.id,
+          })
+          .pipe(Effect.result),
+      ),
+    );
+    const queued = yield* projections.getRun(threadId, root.id);
+    assert.equal(queued?.status, "queued");
+    assert.deepEqual(queued?.output?.value, { retained: true });
+    yield* orchestrator.dispatch({
+      ...resume,
+      commandId: CommandId.make("resume-queued-team"),
+      expectedGeneration: 3,
+    });
+    assert.isTrue((yield* projections.getRun(threadId, root.id))?.queueHeld);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect("binds team delegation to its saved roster, parallel cap and task dependencies", () =>
   Effect.gen(function* () {
@@ -148,6 +573,7 @@ it.effect("binds team delegation to its saved roster, parallel cap and task depe
       parentRunId: parentRun.id,
       parentNodeId: parentRun.rootNodeId!,
       task: "Review the changes.",
+      files: ["src"],
       runtimeMode: "full-access",
       interactionMode: "default",
       createdBy: "agent",
@@ -185,6 +611,28 @@ it.effect("binds team delegation to its saved roster, parallel cap and task depe
     assert.deepEqual(childRun.agentTeam, parentRun.agentTeam);
     assert.equal(childRun.agentTeamWorkerOfRunId, parentRun.id);
     yield* awaitRunStatus(childRun.id, "starting");
+    const { agentTeamWorkerScope, ...legacyWorker } = (yield* projections.getRun(
+      childId,
+      childRun.id,
+    ))!;
+    assert.deepEqual(agentTeamWorkerScope?.files, ["src"]);
+    yield* eventSink.writeWithEffects({
+      events: [
+        {
+          id: EventId.make("legacy-team-worker-without-scope"),
+          type: "run.updated",
+          threadId: childId,
+          runId: childRun.id,
+          occurredAt: yield* DateTime.now,
+          payload: legacyWorker,
+        },
+      ],
+      effects: [],
+    });
+    assert.equal(
+      (yield* projections.getRun(childId, childRun.id))?.agentTeamWorkerScope,
+      undefined,
+    );
 
     const prepared = yield* orchestrator.dispatch({
       ...delegate,
@@ -292,12 +740,205 @@ it.effect("binds team delegation to its saved roster, parallel cap and task depe
       (yield* projections.getRun(dependentRun.threadId, dependentRun.id))?.status,
       "starting",
     );
+    yield* orchestrator.resumeQueuedRuns;
+    assert.equal(
+      (yield* projections.getRun(afterFailedRun.threadId, afterFailedRun.id))?.status,
+      "queued",
+    );
+    const afterFailedTask = (yield* projections.getThreadRecords(threadId, [
+      "subagents",
+    ])).subagents.find((task) => task.childThreadId === afterFailedRun.threadId)!;
+    const transitive = yield* orchestrator.dispatch({
+      ...delegate,
+      commandId: CommandId.make("delegate-after-blocked-team-worker"),
+      modelSelection,
+      dependsOn: [afterFailedTask.id],
+    });
+    const transitiveRun = transitive.storedEvents.flatMap(({ event }) =>
+      event.type === "run.created" ? [event.payload] : [],
+    )[0]!;
+    const settle = {
+      type: "delegated_task.completion-delivery.dispose",
+      commandId: CommandId.make("abandon-failed-team-worker"),
+      parentThreadId: threadId,
+      taskId: firstTask.id,
+      closeFailureReview: true,
+    } as const;
+    const wrongOwner = yield* orchestrator
+      .dispatch({
+        ...settle,
+        commandId: CommandId.make("abandon-failed-team-worker-wrong-owner"),
+        parentThreadId: worker.threadId,
+      })
+      .pipe(Effect.result);
+    assert.isTrue(Result.isFailure(wrongOwner));
+    yield* orchestrator.dispatch(settle);
     yield* awaitRunStatus(afterFailedRun.id, "failed");
+    yield* awaitRunStatus(transitiveRun.id, "failed");
+    const replay = yield* orchestrator.dispatch(settle);
+    assert.isTrue(replay.replayed);
+    yield* orchestrator.resumeQueuedRuns;
+    const rejectedReplacement = yield* orchestrator
+      .dispatch({
+        ...delegate,
+        commandId: CommandId.make("replace-abandoned-team-worker"),
+        modelSelection,
+        assignmentFingerprint: "replace-abandoned-team-worker",
+        replacement: { taskId: firstTask.id },
+      })
+      .pipe(Effect.result);
+    assert.isTrue(Result.isFailure(rejectedReplacement));
     assert.equal(
       (yield* projections.getRun(afterFailedRun.threadId, afterFailedRun.id))?.startedAt,
       null,
     );
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "serializes overlapping team writers in one checkout and admits readers and disjoint writers",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const profileId = AgentTeamProfileId.make("team_scope");
+      yield* settings.updateSettings({
+        agentTeamProfiles: {
+          [profileId]: { name: "Scope team", lead: modelSelection, workers: [modelSelection] },
+        },
+      });
+      const projectId = ProjectId.make("project:team-scope");
+      const lead = (key: string, worktreePath: string | null = null) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make(`thread:team-scope:${key}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`${key}:team-scope:create`),
+            threadId,
+            projectId,
+            title: key,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${key}:team-scope:lead`),
+            threadId,
+            messageId: MessageId.make(`${key}:team-scope:lead`),
+            text: "Start work",
+            context: { version: 1, records: [], agentTeamProfileId: profileId },
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          return (yield* projections.getThreadProjection(threadId)).runs[0]!;
+        });
+      const delegate = (
+        parent: OrchestrationV2Run,
+        key: string,
+        files?: string[],
+        readOnly = false,
+      ) =>
+        orchestrator
+          .dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make(`${key}:team-scope:delegate`),
+            parentThreadId: parent.threadId,
+            parentRunId: parent.id,
+            parentNodeId: parent.rootNodeId!,
+            task: "Check the files",
+            ...(files === undefined ? {} : { files }),
+            readOnly,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(
+            Effect.map(
+              ({ storedEvents }) =>
+                storedEvents.flatMap(({ event }) =>
+                  event.type === "run.created" ? [event.payload] : [],
+                )[0]!,
+            ),
+          );
+      const first = yield* lead("first");
+      const second = yield* lead("second");
+      const isolated = yield* lead("isolated", "D:/repo-worktrees/team-scope-isolated");
+      assert.isTrue(Result.isFailure(yield* delegate(second, "missing-scope").pipe(Effect.result)));
+      const afterSequence = yield* eventSink.latestSequence();
+      const awaitStarting = (run: OrchestrationV2Run) =>
+        eventSink.stream({ afterSequence, eventType: "run.updated" }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === run.id &&
+              event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        );
+      const writer = yield* delegate(first, "writer", ["Src/"]);
+      yield* awaitStarting(writer);
+      assert.isTrue(
+        Result.isFailure(yield* delegate(writer, "outside-parent", ["docs"]).pipe(Effect.result)),
+      );
+      const overlapping = yield* delegate(second, "overlap", ["src/index.ts"]);
+      const wholeCheckout = yield* delegate(second, "whole-checkout", []);
+      const reader = yield* delegate(second, "reader", [], true);
+      const disjoint = yield* delegate(second, "disjoint", ["src2"]);
+      const isolatedWriter = yield* delegate(isolated, "isolated-writer", ["src/index.ts"]);
+      yield* awaitStarting(reader);
+      yield* awaitStarting(disjoint);
+      yield* awaitStarting(isolatedWriter);
+      assert.isTrue(
+        Result.isFailure(yield* delegate(reader, "reader-writer", ["other"]).pipe(Effect.result)),
+      );
+      assert.equal(
+        (yield* projections.getRun(overlapping.threadId, overlapping.id))?.status,
+        "queued",
+      );
+      assert.equal(
+        (yield* projections.getRun(wholeCheckout.threadId, wholeCheckout.id))?.status,
+        "queued",
+      );
+
+      const completedAt = yield* DateTime.now;
+      yield* eventSink.writeWithEffects({
+        events: [
+          {
+            type: "run.updated",
+            id: EventId.make("release-team-writer"),
+            threadId: writer.threadId,
+            runId: writer.id,
+            occurredAt: completedAt,
+            payload: {
+              ...(yield* projections.getRun(writer.threadId, writer.id))!,
+              status: "completed",
+              completedAt,
+            },
+          },
+        ],
+        effects: [],
+      });
+      yield* awaitStarting(overlapping);
+      assert.equal(
+        (yield* projections.getRun(overlapping.threadId, overlapping.id))?.status,
+        "starting",
+      );
+      assert.equal(
+        (yield* projections.getRun(wholeCheckout.threadId, wholeCheckout.id))?.status,
+        "queued",
+      );
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect.each(

@@ -27,6 +27,7 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { ComposerControl, type ComposerControlSize } from "./ComposerControl";
 import { applyNamedTeamTaskBrief, toggleTeamTaskBrief } from "./teamBrief";
@@ -36,6 +37,7 @@ type Editor = {
   name: string;
   lead: ModelSelection;
   workers: ReadonlyArray<ModelSelection>;
+  automaticRouting: boolean;
   guidance: string;
   parallel: string;
 };
@@ -98,16 +100,16 @@ export function ComposerAgentTeams(props: {
     if (saving.current || !readEnvironmentScope(environmentId, AuthSettingsWriteScope)) return;
     saving.current = true;
     setPending(true);
-    try {
+    await (async () => {
       const result = await update({
         environmentId,
         input: { patch: { agentTeamProfiles: { [profileId]: profile } } },
       });
       if (result._tag === "Success") setEditor(null);
-    } finally {
+    })().finally(() => {
       saving.current = false;
       setPending(false);
-    }
+    });
   };
   const save = () => {
     if (!editor || !canSave) return;
@@ -116,6 +118,7 @@ export function ComposerAgentTeams(props: {
       name: editor.name.trim(),
       lead: editor.lead,
       workers: editor.workers,
+      ...(editor.automaticRouting ? { routingPolicy: "available" } : {}),
       ...(guidance ? { leadGuidance: guidance } : {}),
       ...(parallel === undefined ? {} : { maxParallelWorkers: parallel }),
     });
@@ -126,6 +129,7 @@ export function ComposerAgentTeams(props: {
       name: profile.name,
       lead: profile.lead,
       workers: profile.workers,
+      automaticRouting: profile.routingPolicy === "available",
       guidance: profile.leadGuidance ?? "",
       parallel: profile.maxParallelWorkers?.toString() ?? "",
     });
@@ -238,6 +242,26 @@ export function ComposerAgentTeams(props: {
                   </SelectPopup>
                 </Select>
               </div>
+              <div className="flex items-start justify-between gap-3">
+                <div className="grid gap-1.5">
+                  <span id={id + "-routing-label"} className="text-sm font-medium">
+                    <T>Automatically choose worker models</T>
+                  </span>
+                  <p id={id + "-routing-description"} className="text-xs text-muted-foreground">
+                    <T>
+                      When enabled, tasks without a specified model use the first usable worker
+                      model in list order.
+                    </T>{" "}
+                    <T>You can still specify a worker model.</T>
+                  </p>
+                </div>
+                <Switch
+                  aria-labelledby={id + "-routing-label"}
+                  aria-describedby={id + "-routing-description"}
+                  checked={editor.automaticRouting}
+                  onCheckedChange={(checked) => setEditor({ ...editor, automaticRouting: checked })}
+                />
+              </div>
               <div className="grid gap-1.5">
                 <label htmlFor={id + "-parallel"} className="text-sm font-medium">
                   <T>Parallel worker limit</T>
@@ -333,6 +357,7 @@ export function ComposerAgentTeams(props: {
                         name: "",
                         lead: props.selection,
                         workers: [],
+                        automaticRouting: false,
                         guidance: "",
                         parallel: "",
                       })

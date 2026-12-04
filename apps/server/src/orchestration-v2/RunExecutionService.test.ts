@@ -843,78 +843,359 @@ it("does not carry interrupted or still-running child ownership into later attem
   assert.isFalse(RunExecutionService.routeProviderEvent(lateChildNode, identity, state)[0]);
 });
 
-it.effect("rechecks run ownership immediately before calling the provider", () =>
-  Effect.gen(function* () {
-    const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
-    const guardCalls = yield* Ref.make(0);
-    const providerStarts = yield* Ref.make(0);
-    const threadId = ThreadId.make("thread:run-execution-start-guard");
-    const runId = RunId.make("run:run-execution-start-guard");
-    const attemptId = RunAttemptId.make("attempt:run-execution-start-guard");
-    const providerThreadId = ProviderThreadId.make("provider-thread:run-execution-start-guard");
-    const providerInstanceId = ProviderInstanceId.make("codex");
-    const providerSessionId = ProviderSessionId.make("session:run-execution-start-guard");
-    const rootNodeId = NodeId.make("node:run-execution-start-guard");
-    const run = {
-      id: runId,
-      threadId,
-      ordinal: 1,
-      providerInstanceId,
-    } as OrchestrationV2Run;
-    const rootNode = { id: rootNodeId } as OrchestrationV2ExecutionNode;
-    const providerThread = {
-      id: providerThreadId,
-      driver,
-    } as OrchestrationV2ProviderThread;
-    const attempt = {
-      id: attemptId,
-      providerTurnId: null,
-    } as OrchestrationV2RunAttempt;
-    const session = {
-      events: Stream.never,
-      startTurn: () => Ref.update(providerStarts, (count) => count + 1),
-    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+it.effect.each([
+  { boundary: "preparation guard", change: "Stop", unsent: true },
+  { boundary: "execution guard", change: "replacement", unsent: true },
+  { boundary: "preparation read failure", change: "replacement", unsent: true },
+  { boundary: "execution read failure", change: "Stop", unsent: true },
+  { boundary: "team pause", change: "replacement", unsent: true },
+  { boundary: "native rejection", change: "Stop", unsent: true },
+  { boundary: "native transport failure", change: "replacement", unsent: false },
+  { boundary: "native acknowledgement timeout", change: "Stop", unsent: false },
+] as const)(
+  "handles $change during $boundary for the exact team attempt",
+  ({ boundary, change, unsent }) =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const gate = Deferred.succeed(entered, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
+      const guardCalls = yield* Ref.make(0);
+      const providerStarts = yield* Ref.make(0);
+      const threadId = ThreadId.make("thread:run-execution-start-guard");
+      const runId = RunId.make("run:run-execution-start-guard");
+      const attemptId = RunAttemptId.make("attempt:run-execution-start-guard");
+      const replacementId = RunAttemptId.make("attempt:replacement");
+      const activeAttempt = yield* Ref.make<RunAttemptId | null>(attemptId);
+      const providerThreadId = ProviderThreadId.make("provider-thread:run-execution-start-guard");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const providerSessionId = ProviderSessionId.make("session:run-execution-start-guard");
+      const rootNodeId = NodeId.make("node:run-execution-start-guard");
+      const run = {
+        id: runId,
+        threadId,
+        ordinal: 1,
+        providerInstanceId,
+      } as OrchestrationV2Run;
+      const rootNode = { id: rootNodeId } as OrchestrationV2ExecutionNode;
+      const providerThread = {
+        id: providerThreadId,
+        driver,
+      } as OrchestrationV2ProviderThread;
+      const attempt = {
+        id: attemptId,
+        providerThreadId,
+        providerTurnId: null,
+        agentTeamNativeSettlement: "pending",
+      } as OrchestrationV2RunAttempt;
+      const storedAttempts = yield* Ref.make<ReadonlyArray<OrchestrationV2RunAttempt>>([attempt]);
+      const staleWrites = yield* Ref.make(0);
+      const nativeStart = boundary.startsWith("native ");
+      const ownershipFailure = new ProjectionStore.ProjectionStoreReadError({
+        threadId,
+        cause: "ownership read failed",
+      });
+      const nativeError = new ProviderAdapter.ProviderAdapterTurnStartError({
+        driver,
+        threadId,
+        providerThreadId,
+        runId,
+        cause:
+          boundary === "native rejection"
+            ? {
+                _tag: "CodexAppServerRequestError",
+                method: "turn/start",
+                operation: "receive-response",
+              }
+            : boundary === "native acknowledgement timeout"
+              ? { _tag: "CodexAppServerUnresponsiveError", method: "turn/start" }
+              : { _tag: "CodexAppServerTransportError" },
+      });
+      const session = {
+        driver,
+        supportsNativePause: true,
+        events: Stream.never,
+        startTurn: () =>
+          Ref.update(providerStarts, (count) => count + 1).pipe(
+            Effect.andThen(gate),
+            Effect.andThen(Effect.fail(nativeError)),
+          ),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            McpAppModelContext.layerEmpty,
+            PreviewAgentActivity.layer,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            mockEventSink({
+              writeIfRunCurrent: ({ activeAttemptId }) =>
+                Effect.gen(function* () {
+                  assert.equal(activeAttemptId, attemptId);
+                  assert.notEqual(yield* Ref.get(activeAttempt), attemptId);
+                  yield* Ref.update(staleWrites, (count) => count + 1);
+                  return { committed: false, storedEvents: [] };
+                }),
+              settleAgentTeamAttempt: (input) =>
+                Effect.gen(function* () {
+                  assert.equal(input.threadId, threadId);
+                  assert.equal(input.runId, runId);
+                  assert.equal(input.attemptId, attemptId);
+                  assert.equal(input.providerThreadId, providerThreadId);
+                  yield* Ref.update(storedAttempts, (rows) =>
+                    rows.map((row) =>
+                      row.id === input.attemptId
+                        ? { ...row, agentTeamNativeSettlement: "settled" }
+                        : row,
+                    ),
+                  );
+                }),
+            }),
+            IdAllocator.layer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+      const startup = yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        yield* runExecution.startRootRun({
+          commandId: CommandId.make("command:run-execution-start-guard"),
+          appThread: rootAppThread(threadId),
+          providerSessionId,
+          session,
+          run,
+          rootNode,
+          checkpointScope: {
+            id: CheckpointScopeId.make("checkpoint-scope:run-execution-start-guard"),
+          } as OrchestrationV2CheckpointScope,
+          providerThread,
+          attempt,
+          attemptId,
+          providerTurnOrdinal: 1,
+          shouldStartProviderTurn: () =>
+            Effect.gen(function* () {
+              const check = yield* Ref.getAndUpdate(guardCalls, (calls) => calls + 1);
+              if (boundary.startsWith(check === 0 ? "preparation " : "execution ")) {
+                yield* gate;
+                if (boundary.endsWith("failure")) return yield* ownershipFailure;
+              }
+              return (yield* Ref.get(activeAttempt)) === attemptId;
+            }),
+          isAgentTeamPaused: () =>
+            boundary === "team pause" ? gate.pipe(Effect.as(true)) : Effect.succeed(false),
+          message: {
+            messageId: MessageId.make("message:run-execution-start-guard"),
+            text: "Do not start after ownership changes.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          },
+        });
+      }).pipe(Effect.provide(layerTest), Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(entered);
+      yield* Ref.set(activeAttempt, change === "replacement" ? replacementId : null);
+      const oldAttempt = { ...attempt, status: "interrupted" } as const;
+      const replacement = { ...attempt, id: replacementId, status: "running" } as const;
+      yield* Ref.set(
+        storedAttempts,
+        change === "replacement" ? [oldAttempt, replacement] : [oldAttempt],
+      );
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(startup);
 
-    yield* runExecution.startRootRun({
-      commandId: CommandId.make("command:run-execution-start-guard"),
-      appThread: rootAppThread(threadId),
-      providerSessionId,
-      session,
-      run,
-      rootNode,
-      checkpointScope: {
-        id: CheckpointScopeId.make("checkpoint-scope:run-execution-start-guard"),
-      } as OrchestrationV2CheckpointScope,
-      providerThread,
-      attempt,
-      attemptId,
-      providerTurnOrdinal: 1,
-      shouldStartProviderTurn: () =>
-        Ref.modify(guardCalls, (calls) => [calls === 0, calls + 1] as const),
-      message: {
-        messageId: MessageId.make("message:run-execution-start-guard"),
-        text: "Do not start after ownership changes.",
-        attachments: [],
-        createdBy: "user",
-        creationSource: "web",
-      },
-      modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
-      runtimePolicy: {
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        cwd: process.cwd(),
-        approvalPolicy: "never",
-        sandboxPolicy: {
-          type: "readOnly",
-          access: { type: "fullAccess" },
-          networkAccess: false,
-        },
-      },
-    });
+      assert.equal(yield* Ref.get(providerStarts), nativeStart ? 1 : 0);
+      assert.equal(
+        yield* Ref.get(staleWrites),
+        boundary.endsWith("guard") || boundary === "native acknowledgement timeout" ? 0 : 1,
+      );
+      assert.deepEqual(yield* Ref.get(storedAttempts), [
+        { ...oldAttempt, agentTeamNativeSettlement: unsent ? "settled" : "pending" },
+        ...(change === "replacement" ? [replacement] : []),
+      ]);
+    }),
+);
 
-    assert.equal(yield* Ref.get(guardCalls), 2);
-    assert.equal(yield* Ref.get(providerStarts), 0);
-  }).pipe(Effect.provide(layerRunExecutionTest)),
+it.effect.each(["completed", "rejected"] as const)(
+  "keeps an ambiguous team start subscribed for a later native %s outcome",
+  (outcome) =>
+    Effect.gen(function* () {
+      const key = "late-team-pause";
+      const threadId = ThreadId.make(key);
+      const runId = RunId.make(key);
+      const attemptId = RunAttemptId.make(key);
+      const providerThreadId = ProviderThreadId.make(key);
+      const providerTurnId = ProviderTurnId.make(key);
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const paused = yield* Ref.make(false);
+      const finalized = yield* Deferred.make<OrchestrationV2RunAttempt>();
+      const interrupt = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2InterruptInput>();
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            McpAppModelContext.layerEmpty,
+            PreviewAgentActivity.layer,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            mockEventSink({
+              writeIfRunCurrent: ({ events }) =>
+                Effect.gen(function* () {
+                  for (const event of events) {
+                    if (event.type === "run-attempt.updated")
+                      yield* Deferred.succeed(finalized, event.payload);
+                  }
+                  return { committed: true, storedEvents: [] } as const;
+                }),
+            }),
+            IdAllocator.layer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        yield* runExecution.startRootRun({
+          commandId: CommandId.make(key),
+          appThread: rootAppThread(threadId),
+          providerSessionId: ProviderSessionId.make(key),
+          session: {
+            driver,
+            supportsNativePause: true,
+            events: Stream.fromQueue(events),
+            startTurn: (input: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+              Effect.sync(() => assert.isTrue(input.retainLateNativeTurn)).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver,
+                      threadId,
+                      providerThreadId,
+                      runId,
+                      cause: { _tag: "CodexAppServerUnresponsiveError", method: "turn/start" },
+                    }),
+                  ),
+                ),
+              ),
+            interruptTurn: (input: ProviderAdapter.ProviderAdapterV2InterruptInput) =>
+              Deferred.succeed(interrupt, input).pipe(Effect.asVoid),
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          run: { id: runId, threadId, ordinal: 1, providerInstanceId } as OrchestrationV2Run,
+          rootNode: { id: NodeId.make(key) } as OrchestrationV2ExecutionNode,
+          checkpointScope: { id: CheckpointScopeId.make(key) } as OrchestrationV2CheckpointScope,
+          providerThread: { id: providerThreadId, driver } as OrchestrationV2ProviderThread,
+          attempt: {
+            id: attemptId,
+            providerTurnId: null,
+            agentTeamNativeSettlement: "pending",
+          } as OrchestrationV2RunAttempt,
+          attemptId,
+          providerTurnOrdinal: 1,
+          shouldStartProviderTurn: () => Effect.succeed(true),
+          shouldFinalizeRun: () => Effect.succeed(true),
+          isAgentTeamPaused: () => Ref.get(paused),
+          message: {
+            messageId: MessageId.make(key),
+            text: "Run the team task.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          },
+        });
+        yield* Ref.set(paused, true);
+        if (outcome === "rejected") {
+          const rejection = {
+            type: "turn.start_rejected",
+            driver,
+            threadId,
+            providerThreadId,
+            runId,
+            attemptId,
+          } as const;
+          yield* Queue.offer(events, { ...rejection, runId: RunId.make("different-run") });
+          yield* Queue.offer(events, rejection);
+          const settled = yield* Deferred.await(finalized);
+          assert.equal(settled.status, "failed");
+          assert.equal(settled.agentTeamNativeSettlement, "settled");
+          return;
+        }
+        yield* Queue.offer(events, {
+          type: "provider_turn.updated",
+          threadId,
+          driver,
+          providerTurn: {
+            id: providerTurnId,
+            providerThreadId,
+            runAttemptId: attemptId,
+            ordinal: 1,
+            status: "running",
+          } as OrchestrationV2ProviderTurn,
+        });
+        const request = yield* Deferred.await(interrupt);
+        assert.equal(request.attemptId, attemptId);
+        assert.equal(request.providerTurnId, providerTurnId);
+        assert.isTrue(request.requireNativeSettlement);
+        const terminal = {
+          type: "turn.terminal",
+          driver,
+          providerThreadId,
+          providerTurnId,
+          runOrdinal: 1,
+          status: "interrupted",
+          failure: null,
+          threadDisposition: "reusable",
+        } as const;
+        yield* Queue.offer(events, terminal);
+        yield* Queue.offer(events, {
+          ...terminal,
+          nativeCompletion: { attemptId: RunAttemptId.make("different-attempt") },
+        });
+        yield* Queue.offer(events, {
+          ...terminal,
+          status: "completed",
+          nativeCompletion: { attemptId },
+        });
+        const settled = yield* Deferred.await(finalized);
+        assert.equal(settled.status, "completed");
+        assert.equal(settled.agentTeamNativeSettlement, "settled");
+      }).pipe(Effect.provide(layerTest));
+    }),
 );
 
 it.effect("passes the thread's MCP app context to the provider under a safe key", () =>

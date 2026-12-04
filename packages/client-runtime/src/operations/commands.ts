@@ -8,6 +8,7 @@ import {
   CheckpointScopeId,
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2CheckpointUnavailableError,
+  OrchestrationV2DispatchCommandError,
   WS_METHODS,
   type ChatAttachment,
   MessageId,
@@ -37,8 +38,10 @@ import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
+import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
@@ -274,6 +277,13 @@ export interface MergeThreadBackInput extends CommandMetadata {
 export interface ResumeThreadQueueInput extends ThreadCommandInput {
   readonly runId?: RunId;
 }
+
+export interface ResumeAgentTeamInput extends ThreadCommandInput {
+  readonly rootRunId: RunId;
+  readonly expectedGeneration: number;
+}
+
+export type PauseAgentTeamInput = ResumeAgentTeamInput;
 
 export interface PromoteQueuedRunInput extends ThreadCommandInput {
   readonly queuedRunId: RunId;
@@ -1208,6 +1218,37 @@ export const mergeThreadBack = Effect.fn("EnvironmentCommands.mergeThreadBack")(
     sourcePoint: { type: "run", runId: input.runId },
   });
 });
+
+const changeAgentTeamLifecycle = Effect.fn("EnvironmentCommands.changeAgentTeamLifecycle")(
+  function* (type: "agent-team.pause" | "agent-team.resume", input: ResumeAgentTeamInput) {
+    return yield* resendAfterSocketLoss(
+      dispatch({
+        type,
+        commandId: yield* allocateCommandId(input),
+        threadId: input.threadId,
+        rootRunId: input.rootRunId,
+        expectedGeneration: input.expectedGeneration,
+      }),
+    );
+  },
+);
+
+export const pauseAgentTeam = (input: PauseAgentTeamInput) =>
+  changeAgentTeamLifecycle("agent-team.pause", input);
+
+export const resumeAgentTeam = (input: ResumeAgentTeamInput) =>
+  changeAgentTeamLifecycle("agent-team.resume", input);
+
+const isDispatchCommandError = Schema.is(OrchestrationV2DispatchCommandError);
+
+export function isAgentTeamResumeAwaitingProvider(cause: Cause.Cause<unknown>): boolean {
+  const error = Option.getOrUndefined(Cause.findErrorOption(cause));
+  return (
+    isDispatchCommandError(error) &&
+    error.commandType === "agent-team.resume" &&
+    error.message === "The provider has not confirmed that all agent team turns have ended."
+  );
+}
 
 export const resumeThreadQueue = Effect.fn("EnvironmentCommands.resumeThreadQueue")(function* (
   input: ResumeThreadQueueInput,

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   CommandId,
   ProviderDriverKind,
@@ -69,6 +70,7 @@ import {
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -80,13 +82,16 @@ import {
 } from "../sourceControl/threadPullRequests.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -115,6 +120,7 @@ import {
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { OrchestratorAssignmentConflictError } from "../orchestration-v2/Orchestrator.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -885,6 +891,41 @@ function stablePart(value: string): string {
   return encodeURIComponent(value);
 }
 
+function assignmentIntent(
+  input: OrchestratorMcpDelegateTaskInput,
+  target: OrchestratorMcpTarget | undefined,
+  title: string | undefined,
+) {
+  return [
+    ...(input.replacement === undefined
+      ? []
+      : [[input.replacement.taskId, input.replacement.failedReview ?? false]]),
+    taskPrompt(input),
+    title,
+    target?.providerInstanceId,
+    target?.driverKind,
+    target?.model,
+    target?.options?.map(({ id, value }) => JSON.stringify([id, value])).sort(),
+    input.files === undefined
+      ? undefined
+      : [...new Set(input.files.map((file) => file.replace(/\/$/u, "")))].sort(),
+    input.readOnly ?? false,
+    [...new Set(input.dependsOn)].sort(),
+    input.isolation ?? "shared",
+    input.mode ?? "async",
+    input.runtimeMode ?? "inherit",
+    input.interactionMode ?? "inherit",
+  ];
+}
+
+function workerTarget(worker: ModelSelection): OrchestratorMcpTarget {
+  return {
+    providerInstanceId: worker.instanceId,
+    model: worker.model,
+    ...(worker.options === undefined ? {} : { options: worker.options }),
+  };
+}
+
 function stableCommandId(input: {
   readonly scope: McpInvocationScope;
   readonly requestKey: string;
@@ -1455,6 +1496,11 @@ function timelineItemsWithinBudget(
 
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
+  const digest = yield* Digest.Digest;
+  const assignmentDigest = (parts: ReadonlyArray<unknown>) =>
+    digest
+      .digest(Digest.sha256, new TextEncoder().encode(JSON.stringify(parts)))
+      .pipe(Effect.map(Hex.encode), Effect.orDie);
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
@@ -1957,6 +2003,38 @@ const make = Effect.gen(function* () {
       supportedRuntimeModes: provider.supportedRuntimeModes,
     };
   });
+
+  const resolveAvailableWorker = Effect.fn("OrchestratorMcpService.resolveAvailableWorker")(
+    function* (
+      workers: ReadonlyArray<ModelSelection>,
+      context: Omit<Parameters<typeof resolveTargetRechecking>[0], "target">,
+    ) {
+      const refusals: string[] = [];
+      for (const worker of workers) {
+        const enabled = yield* threadManagement.isProviderInstanceEnabledForProject({
+          projectId: context.parent.thread.projectId,
+          instanceId: worker.instanceId,
+        });
+        if (!enabled) {
+          refusals.push(`${worker.instanceId}/${worker.model}: disabled for this project`);
+          continue;
+        }
+        const resolved = yield* Effect.result(
+          resolveTargetRechecking({ ...context, target: workerTarget(worker) }),
+        );
+        if (Result.isFailure(resolved)) {
+          refusals.push(`${worker.instanceId}/${worker.model}: ${resolved.failure.message}`);
+          continue;
+        }
+        if (resolved.success.modelSelection.model === worker.model) return resolved.success;
+        refusals.push(`${worker.instanceId}/${worker.model}: resolves to a different model`);
+      }
+      return yield* failure(
+        "provider_unavailable",
+        `No worker in this run's agent team is available. ${refusals.join("; ")}`,
+      );
+    },
+  );
 
   const requestKey = (clientRequestId: string | undefined): Effect.Effect<string> =>
     clientRequestId === undefined ? random.uuidV4() : Effect.succeed(clientRequestId);
@@ -3041,6 +3119,24 @@ const make = Effect.gen(function* () {
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
+        if (input.replacement !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "Replacement requires a local named agent team.",
+          );
+        }
+        if (input.assignmentKey !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "Assignment keys require a local named agent team.",
+          );
+        }
+        if (input.files !== undefined || input.readOnly !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "Assignment file scopes require a local named agent team.",
+          );
+        }
         if ((input.dependsOn?.length ?? 0) > 0) {
           return yield* failure(
             "invalid_request",
@@ -3090,31 +3186,72 @@ const make = Effect.gen(function* () {
           "Delegated tasks require an active run owned by this MCP provider session.",
         );
       }
+      const team = parentRun.agentTeam;
+      if (input.replacement !== undefined && team === undefined) {
+        return yield* failure("invalid_request", "Replacement requires a local named agent team.");
+      }
+      if (input.assignmentKey !== undefined && team === undefined) {
+        return yield* failure(
+          "invalid_request",
+          "Assignment keys require a local named agent team.",
+        );
+      }
+      const automaticRouting = team?.profile.routingPolicy === "available";
+      const defaultWorker = automaticRouting ? undefined : team?.profile.workers[0];
+      const requestedTarget =
+        input.target ?? (defaultWorker === undefined ? undefined : workerTarget(defaultWorker));
+      const teamRequestKey = input.assignmentKey ?? input.replacement?.taskId;
+      const key =
+        teamRequestKey === undefined
+          ? yield* requestKey(input.clientRequestId)
+          : `command:mcp:team-${input.assignmentKey === undefined ? "replacement" : "assignment"}:${yield* assignmentDigest(
+              [scope.thread.threadId, team?.rootRunId ?? parentRun.id, teamRequestKey],
+            )}`;
+      const commandId =
+        teamRequestKey === undefined
+          ? stableCommandId({ scope, requestKey: key, operation: "delegate-task" })
+          : CommandId.make(key);
+      // Legacy snapshots keep the persisted hash that treated the first worker as an explicit target.
+      const fingerprint =
+        teamRequestKey !== undefined || (automaticRouting && input.clientRequestId !== undefined)
+          ? yield* assignmentDigest([
+              ...(automaticRouting ? ["available", input.target !== undefined] : []),
+              ...assignmentIntent(input, requestedTarget, title),
+            ])
+          : undefined;
+      if (fingerprint !== undefined) {
+        const taskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+        const [boundTask] = yield* loadTasks(scope.thread.threadId, [taskId]);
+        if (boundTask !== undefined) {
+          const legacyClientReplay =
+            teamRequestKey === undefined && boundTask.assignmentFingerprint === undefined;
+          if (!legacyClientReplay && boundTask.assignmentFingerprint !== fingerprint) {
+            return yield* failure(
+              "assignment_conflict",
+              new OrchestratorAssignmentConflictError({ commandId }).message,
+            );
+          }
+          return yield* input.mode === "wait"
+            ? awaitTask(scope, taskId, key, input.timeoutMs)
+            : readTask(scope, taskId, false, true);
+        }
+      }
       const providers = yield* loadProviders;
-      const key = yield* requestKey(input.clientRequestId);
-      const commandId = stableCommandId({
-        scope,
-        requestKey: key,
-        operation: "delegate-task",
-      });
-      const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-      const defaultWorker = parentRun.agentTeam?.profile.workers[0];
-      const target = yield* resolveTargetRechecking({
+      const isRetryOfAcceptedDelegation =
+        fingerprint === undefined && (yield* threadManagement.hasReceipt(commandId));
+      const targetContext = {
         parent,
-        target:
-          input.target ??
-          (defaultWorker === undefined
-            ? undefined
-            : {
-                providerInstanceId: defaultWorker.instanceId,
-                model: defaultWorker.model,
-                ...(defaultWorker.options === undefined ? {} : { options: defaultWorker.options }),
-              }),
         providers,
         cwd: yield* parentWorkspaceCwd(parent),
-        skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
-        skipAgentModeRefusal: isRetryOfAcceptedDelegation,
-      });
+      };
+      const target = yield* automaticRouting && input.target === undefined
+        ? resolveAvailableWorker(team.profile.workers, targetContext)
+        : resolveTargetRechecking({
+            ...targetContext,
+            target: requestedTarget,
+            skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+            skipAgentModeRefusal: isRetryOfAcceptedDelegation,
+          });
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -3217,21 +3354,29 @@ const make = Effect.gen(function* () {
               runtimeMode,
               interactionMode,
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+              ...(input.replacement === undefined ? {} : { replacement: input.replacement }),
               ...(input.dependsOn === undefined ? {} : { dependsOn: input.dependsOn }),
+              ...(input.files === undefined ? {} : { files: input.files }),
+              ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
+              ...(fingerprint === undefined ? {} : { assignmentFingerprint: fingerprint }),
               // Async delegations wake the parent on every child terminal; wait
               // delegations deliver through the blocking tool call until `awaitTask`
               // gives up the wait (timeout, cancelled call) and upgrades the wake.
               completionWake: input.mode === "wait" ? "settled_only" : "always",
             })
             .pipe(
-              Effect.mapError((error) =>
-                error._tag === "ThreadManagementProviderInstanceDisabledError"
-                  ? threadManagementFailure(error)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
-              ),
+              Effect.mapError((error) => {
+                if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
+                  return threadManagementFailure(error);
+                }
+                if (error._tag === "OrchestratorAssignmentConflictError") {
+                  return failure("assignment_conflict", error.message);
+                }
+                return failure(
+                  "orchestration_error",
+                  `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                );
+              }),
             );
           const taskEvent = result.storedEvents.find(
             (stored) =>
@@ -3251,6 +3396,7 @@ const make = Effect.gen(function* () {
               stored.event.type === "run.created" && stored.event.threadId === childThreadId,
           );
           if (
+            (fingerprint === undefined || !result.replayed) &&
             childThreadId !== null &&
             childRunEvent?.event.type === "run.created" &&
             childRunEvent.event.payload.workspacePreparation !== undefined
@@ -3318,8 +3464,16 @@ const make = Effect.gen(function* () {
       const parentTask = (yield* loadTasks(scope.thread.threadId, [input.taskId])).find(
         (task) => task.id === input.taskId && task.origin === "app_owned",
       );
+      const ownerRun =
+        parentTask?.runId == null || current.status === "completed"
+          ? undefined
+          : (yield* loadThreadRecords(scope.thread.threadId, ["runs"], {
+              runIds: [parentTask.runId],
+            })).runs[0];
+      const closeFailureReview = ownerRun?.agentTeam !== undefined;
       const disposeCompletionDelivery =
-        parentTask?.completionDelivery?.state === "disposed"
+        parentTask?.completionDelivery?.state === "disposed" &&
+        (!closeFailureReview || parentTask.failureReviewClosed === true)
           ? Effect.void
           : threadManagement
               .dispatch({
@@ -3331,6 +3485,7 @@ const make = Effect.gen(function* () {
                 }),
                 parentThreadId: scope.thread.threadId,
                 taskId: input.taskId,
+                ...(closeFailureReview ? { closeFailureReview: true } : {}),
               })
               .pipe(
                 Effect.asVoid,
@@ -4151,4 +4306,4 @@ export const layer: Layer.Layer<
   | SecretRequests.SecretRequests
   | ServerSettings.ServerSettingsService
   | RemoteDelegation.RemoteDelegation
-> = Layer.effect(OrchestratorMcpService, make);
+> = Layer.effect(OrchestratorMcpService, make).pipe(Layer.provide(NodeCrypto.layerDigest));

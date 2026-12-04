@@ -48,8 +48,10 @@ import {
   archiveThread,
   forkSideChat,
   interruptThreadTurn,
+  pauseAgentTeam,
   promoteQueuedRun,
   revertThreadCheckpoint,
+  resumeAgentTeam,
   resumeThreadQueue,
   startThreadTurn,
 } from "./commands.ts";
@@ -151,6 +153,28 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
 });
 
 describe("V2 environment commands", () => {
+  it.effect.each([
+    { action: "pause", execute: pauseAgentTeam },
+    { action: "resume", execute: resumeAgentTeam },
+  ])(
+    "dispatches team $action for the exact lead thread, root and generation",
+    ({ action, execute }) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [] });
+        const input = {
+          commandId: CommandId.make(`${action}-team`),
+          threadId: v2ThreadId,
+          rootRunId: RunId.make("requested-root"),
+          expectedGeneration: 4,
+        };
+        yield* execute(input).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        );
+        expect(commands).toEqual([{ type: `agent-team.${action}`, ...input }]);
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
   it.effect("distinguishes sending a selected queued message from resuming queue order", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];

@@ -71,6 +71,7 @@ import {
   OrchestrationV2ProviderSessionJson as OrchestrationV2ProviderSessionJsonSchema,
   OrchestrationV2ProviderThreadJson as OrchestrationV2ProviderThreadJsonSchema,
   OrchestrationV2ProviderTurnJson as OrchestrationV2ProviderTurnJsonSchema,
+  type OrchestrationV2RunAttempt,
   OrchestrationV2RunAttemptJson as OrchestrationV2RunAttemptJsonSchema,
   OrchestrationV2RunJson as OrchestrationV2RunJsonSchema,
   OrchestrationV2RuntimeRequestJson as OrchestrationV2RuntimeRequestJsonSchema,
@@ -860,6 +861,22 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<OrchestrationV2Run | undefined, ProjectionStoreV2Error>;
+  readonly getActiveAgentTeamRoots: Effect.Effect<
+    ReadonlyArray<OrchestrationV2Run>,
+    ProjectionStoreV2Error
+  >;
+  readonly getAgentTeamRoot: (
+    rootRunId: RunId,
+  ) => Effect.Effect<OrchestrationV2Run | undefined, ProjectionStoreV2Error>;
+  readonly getAgentTeamPendingAttempts: (
+    rootRunId: RunId,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly attempt: OrchestrationV2RunAttempt }>,
+    ProjectionStoreV2Error
+  >;
+  readonly getAgentTeamWakeRuns: (
+    rootRunId: RunId,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
   /**
    * One snapshot: the `windowSize` runs that ended last, unfinished runs, the runs of `taskIds` and
    * their wakes. `runsFloor` is set when older runs were left out; every run that ran after it is
@@ -887,6 +904,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly threadId: ThreadId; readonly status: "queued" | "active" }>,
     ProjectionStoreV2Error
   >;
+  readonly getAgentTeamWorkspaceWorkers: (
+    workspaceKey: string,
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
@@ -2509,6 +2530,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ELSE ${payload}
       END
     `;
+    const keepCurrentAgentTeamLifecycle = (payload: Statement.Fragment) => sql`
+      CASE
+        WHEN json_extract(orchestration_v2_projection_runs.payload_json, '$.agentTeamLifecycle.generation')
+          >= COALESCE(json_extract(excluded.payload_json, '$.agentTeamLifecycle.generation'), -1)
+        THEN json_set(
+          ${payload},
+          '$.agentTeamLifecycle',
+          orchestration_v2_projection_runs.payload_json -> '$.agentTeamLifecycle'
+        )
+        ELSE ${payload}
+      END
+    `;
     // Only a submission sets the output; a lifecycle write carries it as it was when read.
     const keepRecordedRunOutput = (payload: Statement.Fragment) => sql`
       CASE
@@ -2737,7 +2770,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 payload_json = ${keepRecordedRunOutput(
                   keepRecordedRunField(
                     keepRecordedRunField(
-                      keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedCompletion"),
+                      keepRecordedRunField(
+                        keepCurrentAgentTeamLifecycle(sql`excluded.payload_json`),
+                        "$.delegatedCompletion",
+                      ),
                       "$.restartCancelledBackgroundWork",
                     ),
                     "$.explicitQueue",
@@ -2813,7 +2849,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 provider_thread_id = excluded.provider_thread_id,
                 provider_turn_id = excluded.provider_turn_id,
                 status = excluded.status,
-                payload_json = excluded.payload_json
+                payload_json = CASE
+                  WHEN json_extract(orchestration_v2_projection_run_attempts.payload_json, '$.agentTeamNativeSettlement') = 'settled'
+                    OR (json_type(excluded.payload_json, '$.agentTeamNativeSettlement') IS NULL
+                      AND json_type(orchestration_v2_projection_run_attempts.payload_json, '$.agentTeamNativeSettlement') IS NOT NULL)
+                  THEN json_set(
+                    excluded.payload_json,
+                    '$.agentTeamNativeSettlement',
+                    orchestration_v2_projection_run_attempts.payload_json -> '$.agentTeamNativeSettlement'
+                  )
+                  ELSE excluded.payload_json
+                END
             `;
               break;
             }
@@ -4361,29 +4407,54 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               }
           `
               : sql<PayloadRow>`
-            SELECT payload_json FROM orchestration_v2_projection_runs
-            WHERE thread_id = ${threadId}
-              AND (status IN ('queued','preparing','starting','running','waiting')
-                OR run_id IN (SELECT value FROM json_each(${cohortRunIds}))
-                OR run_id = ${window.requiredRunId ?? null}
-                ${
-                  // Keep the shell's latest run even when its items are outside the newest window.
-                  window.anchorItemId === undefined && window.requiredRunId === undefined
-                    ? sql`OR run_id = ${presentedShellRunId(sql`${threadId}`)}`
-                    : sql``
-                }
-                -- Queued or cancelled turns must not hide the latest actual session.
-                OR run_id = ${latestTodoList?.run_id ?? null}
-                OR run_id = (
-                  SELECT run_id FROM orchestration_v2_projection_runs
-                  WHERE thread_id = ${threadId}
-                    AND provider_thread_id IS NOT NULL
-                    AND json_extract(payload_json, '$.startedAt') IS NOT NULL
-                    AND ${latestTodoList?.plan_id ?? null} IS NOT NULL
-                  ORDER BY ordinal DESC
-                  LIMIT 1
-                ))
-            ORDER BY ordinal ASC
+            WITH retained_run_ids(run_id) AS (
+              SELECT run_id FROM orchestration_v2_projection_runs
+              WHERE thread_id = ${threadId}
+                AND status IN ('queued','preparing','starting','running','waiting')
+              UNION
+              SELECT value FROM json_each(${cohortRunIds})
+              UNION
+              SELECT ${window.requiredRunId ?? null}
+              ${
+                // Keep the shell's latest run even when its items are outside the newest window.
+                window.anchorItemId === undefined && window.requiredRunId === undefined
+                  ? sql`UNION SELECT ${presentedShellRunId(sql`${threadId}`)}`
+                  : sql``
+              }
+              -- Queued or cancelled turns must not hide the latest actual session.
+              UNION
+              SELECT ${latestTodoList?.run_id ?? null}
+              UNION
+              SELECT run_id FROM (
+                SELECT run_id FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${threadId}
+                  AND provider_thread_id IS NOT NULL
+                  AND json_extract(payload_json, '$.startedAt') IS NOT NULL
+                  AND ${latestTodoList?.plan_id ?? null} IS NOT NULL
+                ORDER BY ordinal DESC
+                LIMIT 1
+              )
+            ), retained_runs AS MATERIALIZED (
+              SELECT run.run_id, run.ordinal,
+                json_extract(run.payload_json, '$.agentTeam.rootRunId') AS team_root_run_id
+              FROM retained_run_ids
+              CROSS JOIN orchestration_v2_projection_runs AS run USING (run_id)
+              WHERE run.thread_id = ${threadId}
+            ), window_run_ids AS (
+              SELECT run_id FROM retained_runs
+              UNION
+              -- The original lead run owns the lifecycle even after its own turn ends.
+              SELECT root.run_id FROM retained_runs AS member
+              CROSS JOIN orchestration_v2_projection_runs AS root ON root.run_id = member.team_root_run_id
+              WHERE root.thread_id = ${threadId}
+                AND root.ordinal < member.ordinal
+                AND json_type(root.payload_json, '$.agentTeam') = 'object'
+                AND COALESCE(json_extract(root.payload_json, '$.agentTeam.rootRunId'), root.run_id) = root.run_id
+                AND json_extract(root.payload_json, '$.agentTeamWorkerOfRunId') IS NULL
+            )
+            SELECT run.payload_json FROM window_run_ids
+            CROSS JOIN orchestration_v2_projection_runs AS run USING (run_id)
+            ORDER BY run.ordinal ASC
           `,
           (fields !== undefined && !fields.includes("attempts")) ||
           (window === undefined && matchesNothing(filter?.attemptIds))
@@ -6889,6 +6960,85 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getAgentTeamRoot: ProjectionStoreV2Shape["getAgentTeamRoot"] = (rootRunId) =>
+      sql<PayloadRow>`
+        SELECT payload_json FROM orchestration_v2_projection_runs
+        WHERE run_id = ${rootRunId}
+          AND json_type(payload_json, '$.agentTeam') = 'object'
+          AND COALESCE(json_extract(payload_json, '$.agentTeam.rootRunId'), run_id) = run_id
+          AND json_extract(payload_json, '$.agentTeamWorkerOfRunId') IS NULL
+      `.pipe(
+        Effect.flatMap((rows) =>
+          rows[0] === undefined ? Effect.undefined : decodeRunPayload(rows[0].payload_json),
+        ),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
+    const getActiveAgentTeamRoots = sql<PayloadRow>`
+      WITH outstanding_runs AS (
+        SELECT run_id FROM orchestration_v2_projection_runs
+        WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+           OR CASE WHEN json_valid(payload_json)
+             THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
+             ELSE 0 END
+        UNION
+        SELECT run_id FROM orchestration_v2_projection_subagents
+        WHERE run_id IS NOT NULL
+          AND (status IN ('pending', 'starting', 'running', 'waiting')
+            OR (origin = 'app_owned' AND completion_delivery_state IN ('pending', 'claimed')))
+      ), team_ids AS (
+        SELECT DISTINCT CASE WHEN json_valid(member.payload_json)
+          THEN COALESCE(json_extract(member.payload_json, '$.agentTeam.rootRunId'), member.run_id) END AS id
+        FROM outstanding_runs
+        JOIN orchestration_v2_projection_runs AS member USING (run_id)
+        WHERE CASE WHEN json_valid(member.payload_json)
+          THEN json_type(member.payload_json, '$.agentTeam') = 'object' ELSE 0 END
+      )
+      SELECT root.payload_json FROM team_ids
+      JOIN orchestration_v2_projection_runs AS root ON root.run_id = team_ids.id
+      WHERE COALESCE(json_extract(root.payload_json, '$.agentTeamLifecycle.status'), 'running') = 'running'
+        AND json_type(root.payload_json, '$.agentTeam') = 'object'
+        AND COALESCE(json_extract(root.payload_json, '$.agentTeam.rootRunId'), root.run_id) = root.run_id
+        AND json_extract(root.payload_json, '$.agentTeamWorkerOfRunId') IS NULL
+    `.pipe(
+      Effect.flatMap((rows) => Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json))),
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    const getAgentTeamPendingAttempts: ProjectionStoreV2Shape["getAgentTeamPendingAttempts"] = (
+      rootRunId,
+    ) =>
+      sql<PayloadRow & { readonly thread_id: ThreadId }>`
+        SELECT attempt.thread_id, attempt.payload_json
+        FROM orchestration_v2_projection_runs AS member
+        JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.run_id = member.run_id
+        WHERE json_type(member.payload_json, '$.agentTeam') = 'object'
+          AND COALESCE(json_extract(member.payload_json, '$.agentTeam.rootRunId'), member.run_id) = ${rootRunId}
+          AND json_extract(attempt.payload_json, '$.agentTeamNativeSettlement') = 'pending'
+      `.pipe(
+        Effect.flatMap((rows) =>
+          Effect.forEach(rows, (row) =>
+            decodeRunAttemptPayload(row.payload_json).pipe(
+              Effect.map((attempt) => ({ threadId: row.thread_id, attempt })),
+            ),
+          ),
+        ),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
+    const getAgentTeamWakeRuns: ProjectionStoreV2Shape["getAgentTeamWakeRuns"] = (rootRunId) =>
+      sql<PayloadRow>`
+        SELECT payload_json FROM orchestration_v2_projection_runs
+        WHERE (status = 'queued' AND json_extract(payload_json, '$.queueHeld') IS NOT 1
+          OR status = 'starting'
+          OR json_type(payload_json, '$.delegatedCompletion.delivery') = 'object')
+          AND json_type(payload_json, '$.agentTeam') = 'object'
+          AND COALESCE(json_extract(payload_json, '$.agentTeam.rootRunId'), run_id) = ${rootRunId}
+      `.pipe(
+        Effect.flatMap((rows) => Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json))),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
     const getHeldQueuedRuns: ProjectionStoreV2Shape["getHeldQueuedRuns"] = (threadId) =>
       sql<PayloadRow>`
         SELECT payload_json FROM orchestration_v2_projection_runs
@@ -6925,6 +7075,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND (status <> 'queued' OR json_extract(payload_json, '$.queueHeld') IS NOT 1)
         ORDER BY requested_at, run_id
       `.pipe(Effect.mapError(controlReadError(threadId)));
+
+    const getAgentTeamWorkspaceWorkers: ProjectionStoreV2Shape["getAgentTeamWorkspaceWorkers"] = (
+      workspaceKey,
+      threadId,
+    ) =>
+      sql<PayloadRow>`
+        SELECT payload_json FROM orchestration_v2_projection_runs
+        WHERE status IN ('queued', 'starting', 'running', 'waiting')
+          AND json_extract(payload_json, '$.agentTeamWorkerScope.workspaceKey') = ${workspaceKey}
+          AND (status <> 'queued' OR json_extract(payload_json, '$.queueHeld') IS NOT 1)
+        ORDER BY requested_at, run_id
+      `.pipe(
+        Effect.flatMap(decodeRows(decodeRunPayload, threadId)),
+        Effect.mapError(controlReadError(threadId)),
+      );
 
     const getMessageCount: ProjectionStoreV2Shape["getMessageCount"] = (threadId) =>
       sql<{
@@ -10490,9 +10655,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getRunMessage: readOnReader(getRunMessage),
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
+      getActiveAgentTeamRoots: readOnReader(() => getActiveAgentTeamRoots)(),
+      getAgentTeamRoot: readOnReader(getAgentTeamRoot),
+      getAgentTeamWakeRuns: readOnReader(getAgentTeamWakeRuns),
+      getAgentTeamPendingAttempts: readOnReader(getAgentTeamPendingAttempts),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getQueuedAgentTeamId: readOnReader(getQueuedAgentTeamId),
       getAgentTeamWorkerQueue: readOnReader(getAgentTeamWorkerQueue),
+      getAgentTeamWorkspaceWorkers: readOnReader(getAgentTeamWorkspaceWorkers),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),

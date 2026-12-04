@@ -1,8 +1,11 @@
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import {
   AgentTeamDependencyIds,
+  AgentTeamFilePaths,
+  AgentTeamLifecycle,
   AgentTeamRunSnapshot,
   AgentTeamWorkerDependencies,
+  AgentTeamWorkerScope,
 } from "./agentTeam.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import * as DateTime from "effect/DateTime";
@@ -904,8 +907,11 @@ export const OrchestrationV2Run = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
   agentTeam: Schema.optional(AgentTeamRunSnapshot),
+  agentTeamLifecycle: Schema.optionalKey(AgentTeamLifecycle),
   agentTeamWorkerOfRunId: Schema.optionalKey(RunId),
   agentTeamWorkerDependencies: Schema.optionalKey(AgentTeamWorkerDependencies),
+  agentTeamDependencyFailed: Schema.optionalKey(Schema.Literal(true)),
+  agentTeamWorkerScope: Schema.optionalKey(AgentTeamWorkerScope),
   providerThreadId: Schema.NullOr(ProviderThreadId),
   userMessageId: MessageId,
   rootNodeId: Schema.NullOr(NodeId),
@@ -983,6 +989,8 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   ]),
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
+  /** Pending claims survive synthetic failures and continue to gate team resume. */
+  agentTeamNativeSettlement: Schema.optionalKey(Schema.Literals(["pending", "settled"])),
   /** The thread's modes when this attempt's turn started. A later change reaches only the next turn. */
   startedModes: Schema.optional(
     Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
@@ -1116,6 +1124,11 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
+export const OrchestrationV2DelegatedTaskReplacement = Schema.Struct({
+  taskId: NodeId,
+  failedReview: Schema.optionalKey(Schema.Boolean),
+});
+
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,
   threadId: ThreadId,
@@ -1133,6 +1146,11 @@ export const OrchestrationV2Subagent = Schema.Struct({
   title: Schema.NullOr(Schema.String),
   model: Schema.NullOr(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
+  assignmentFingerprint: Schema.optionalKey(Schema.String),
+  replacesTaskId: Schema.optionalKey(NodeId),
+  supersededByTaskId: Schema.optionalKey(NodeId),
+  assignmentAttempt: Schema.optionalKey(PositiveInt),
+  failureReviewClosed: Schema.optionalKey(Schema.Literal(true)),
   executedModel: Schema.optional(Schema.String),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
@@ -3442,6 +3460,20 @@ export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJs
 
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
+    type: Schema.Literal("agent-team.pause"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    rootRunId: RunId,
+    expectedGeneration: AgentTeamLifecycle.fields.generation,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("agent-team.resume"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    rootRunId: RunId,
+    expectedGeneration: AgentTeamLifecycle.fields.generation,
+  }),
+  Schema.Struct({
     type: Schema.Literal("thread.stop"),
     commandId: CommandId,
     threadId: ThreadId,
@@ -3789,6 +3821,7 @@ export const OrchestrationV2Command = Schema.Union([
         parentRunId: RunId,
         generation: PositiveInt,
         taskIds: Schema.Array(NodeId),
+        teamGeneration: Schema.optionalKey(AgentTeamLifecycle.fields.generation),
       }),
     ),
     dispatchMode: Schema.Union([
@@ -3949,6 +3982,10 @@ export const OrchestrationV2Command = Schema.Union([
     interactionMode: ProviderInteractionMode,
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
     dependsOn: Schema.optionalKey(AgentTeamDependencyIds),
+    files: Schema.optionalKey(AgentTeamFilePaths),
+    readOnly: Schema.optionalKey(Schema.Boolean),
+    assignmentFingerprint: Schema.optionalKey(Schema.String),
+    replacement: Schema.optionalKey(OrchestrationV2DelegatedTaskReplacement),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     createdAt: Schema.optional(Schema.DateTimeUtc),
@@ -3972,6 +4009,7 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     parentThreadId: ThreadId,
     taskId: NodeId,
+    closeFailureReview: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.created.record"),

@@ -590,6 +590,7 @@ export function routeProviderEvent(
       ];
     case "background_work.updated":
       return [state.ownedProviderTurns.has(event.providerTurnId), state];
+    case "turn.start_rejected":
     case "background_work.lost":
     case "command_output.delta":
     case "prompt_suggestion.updated":
@@ -659,6 +660,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly relatedThreadIds?: ReadonlyArray<ThreadId>;
   readonly relatedProviderThreadIds?: ReadonlyArray<ProviderThreadId>;
   readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly isAgentTeamPaused?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
   readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
@@ -690,6 +692,45 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+}
+
+export const interruptPausedAgentTeamTurn = (
+  session: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+  providerThread: OrchestrationV2ProviderThread,
+  turn: OrchestrationV2ProviderTurn,
+) =>
+  session.supportsNativePause !== true || turn.runAttemptId === null
+    ? Effect.void
+    : session
+        .interruptTurn({
+          providerThread,
+          providerTurnId: turn.id,
+          attemptId: turn.runAttemptId,
+          requireNativeSettlement: true,
+        })
+        .pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("Agent team native pause is still pending", {
+                providerTurnId: turn.id,
+                cause,
+              }),
+          ),
+        );
+
+function nativeStartError(error: unknown): "awaiting" | "rejected" | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  if ("_tag" in error && "method" in error && error.method === "turn/start") {
+    if (error._tag === "CodexAppServerUnresponsiveError") return "awaiting";
+    if (
+      error._tag === "CodexAppServerRequestError" &&
+      "operation" in error &&
+      error.operation === "receive-response"
+    )
+      return "rejected";
+  }
+  return "cause" in error ? nativeStartError(error.cause) : undefined;
 }
 
 type RunBaselineInput = Pick<
@@ -741,6 +782,22 @@ export const layer: Layer.Layer<
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
 
+    const settleAgentTeamAttempt = Effect.fn("RunExecutionService.settleAgentTeamAttempt")(
+      function* ({
+        run,
+        attempt,
+      }: Pick<RunExecutionServiceV2StartRootRunInput, "run" | "attempt">) {
+        if (attempt.agentTeamNativeSettlement !== "pending") return;
+        yield* eventSink.settleAgentTeamAttempt({
+          eventId: yield* idAllocator.allocate.event({ threadId: run.threadId }),
+          threadId: run.threadId,
+          runId: run.id,
+          attemptId: attempt.id,
+          providerThreadId: attempt.providerThreadId,
+        });
+      },
+    );
+
     const writeFinalRunEvents = Effect.fn("RunExecutionService.writeFinalRunEvents")(
       function* (input: {
         readonly run: OrchestrationV2Run;
@@ -761,6 +818,7 @@ export const layer: Layer.Layer<
         readonly terminal: ProviderTerminalEvent;
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
+        readonly noNativeTurnStarted?: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
         readonly writeIfRunCurrent?: {
           readonly activeAttemptId: RunAttemptId;
@@ -771,6 +829,11 @@ export const layer: Layer.Layer<
         const completedAt = input.completedAt ?? (yield* DateTime.now);
         const finalizedAttempt: OrchestrationV2RunAttempt = {
           ...input.attempt,
+          ...(input.attempt.agentTeamNativeSettlement === "pending" &&
+          (input.noNativeTurnStarted === true ||
+            input.terminal.nativeCompletion?.attemptId === input.attempt.id)
+            ? { agentTeamNativeSettlement: "settled" }
+            : {}),
           status: input.terminal.status,
           completedAt,
         };
@@ -831,6 +894,7 @@ export const layer: Layer.Layer<
             });
             yield* input.refreshAfterTurn;
           }
+          if (input.noNativeTurnStarted) yield* settleAgentTeamAttempt(input);
           return false;
         }
         const reason =
@@ -1076,6 +1140,7 @@ export const layer: Layer.Layer<
             effects: finalization.effects,
           });
           if (!result.committed) {
+            if (input.noNativeTurnStarted) yield* settleAgentTeamAttempt(input);
             if (restoredHandoffEvents.length > 0) {
               yield* eventSink.writeWithEffects({
                 effects: [],
@@ -1130,6 +1195,16 @@ export const layer: Layer.Layer<
           Effect.map(Fiber.join),
         ),
       startRootRun: Effect.fn("RunExecutionService.startRootRun")(function* (input) {
+        const settleUnsentAttempt = settleAgentTeamAttempt(input).pipe(
+          Effect.mapError(
+            (cause) =>
+              new RunExecutionStartError({
+                commandId: input.commandId,
+                runId: input.run.id,
+                cause,
+              }),
+          ),
+        );
         const rootTurnOrigin: ProviderUsageAnalytics.ProviderTurnOrigin = {
           createdBy: input.message.createdBy,
           creationSource: input.message.creationSource,
@@ -1181,7 +1256,7 @@ export const layer: Layer.Layer<
             input.shouldStartProviderTurn !== undefined &&
             !(yield* input.shouldStartProviderTurn())
           ) {
-            return null;
+            return false as const;
           }
           return responseStreamingMode;
         }).pipe(
@@ -1209,6 +1284,7 @@ export const layer: Layer.Layer<
                   input.providerTurnOrdinal * 100 + 1,
                 ),
                 failureItemPersisted: false,
+                noNativeTurnStarted: true,
                 refreshAfterTurn,
                 writeIfRunCurrent: {
                   activeAttemptId: input.attemptId,
@@ -1227,6 +1303,10 @@ export const layer: Layer.Layer<
               }),
           ),
         );
+        if (responseStreamingMode === false) {
+          yield* settleUnsentAttempt;
+          return;
+        }
         if (responseStreamingMode === null) {
           return;
         }
@@ -1322,6 +1402,7 @@ export const layer: Layer.Layer<
         const finalizeRootRun = Effect.fn("RunExecutionService.finalizeRootRun")(function* (
           terminal: ProviderTerminalEvent,
           abandonedProviderTurn?: OrchestrationV2ProviderTurn,
+          noNativeTurnStarted = false,
         ) {
           if (yield* Ref.get(rootRunFinalized)) {
             return;
@@ -1366,7 +1447,8 @@ export const layer: Layer.Layer<
                 ...(abandonedProviderTurn === undefined ? {} : { abandonedProviderTurn }),
                 ...(restoredHandoffs === undefined ? {} : { restoredHandoffs }),
                 terminal: settledTerminal,
-                failureItemPersisted: settledTerminal.status === "failed",
+                failureItemPersisted: settledTerminal.status === "failed" && !noNativeTurnStarted,
+                noNativeTurnStarted,
                 refreshAfterTurn,
               });
             },
@@ -1382,8 +1464,20 @@ export const layer: Layer.Layer<
           // as interrupted. The completed write refuses in the same transaction
           // as a stored Stop request, so a racing Stop stays authoritative.
           const handedOff = terminal.status === "interrupted" && (yield* workspaceHandedOff);
-          if (!handedOff || !(yield* writeTerminal({ ...terminal, status: "completed" }))) {
-            yield* writeTerminal(terminal);
+          const finalized =
+            handedOff && (yield* writeTerminal({ ...terminal, status: "completed" }))
+              ? true
+              : yield* writeTerminal(terminal);
+          if (
+            !finalized &&
+            !noNativeTurnStarted &&
+            terminal.nativeCompletion?.attemptId === input.attempt.id
+          ) {
+            yield* settleAgentTeamAttempt(input).pipe(
+              Effect.mapError(
+                (cause) => new RunExecutionIngestError({ runId: input.run.id, cause }),
+              ),
+            );
           }
           if (isRunOwnedSubagentTerminalStatus(terminal.status) && !childTurnsContinue(terminal)) {
             yield* Ref.set(openRunOwnedSubagents, emptyOpenRunOwnedSubagentProjection());
@@ -1732,9 +1826,41 @@ export const layer: Layer.Layer<
         // as a dev server keep this consumer alive afterwards and must not pin preview focus.
         const endPreviewActivity = yield* previewAgentActivity.begin(input.run.threadId);
         // Per-event routing and lifecycle bookkeeping share the run's tracing boundary.
+        const pauseTracked = input.attempt.agentTeamNativeSettlement === "pending";
+        const compact =
+          input.message.attachments.length === 0 &&
+          input.message.text.trim().toLowerCase() === "/compact";
+        const retainLateNativeTurn =
+          pauseTracked && !compact && input.session.supportsNativePause === true;
         const routeEvent = Effect.fnUntraced(function* (
           event: ProviderAdapter.ProviderAdapterV2Event,
         ) {
+          if (event.type === "turn.terminal") {
+            if (
+              event.nativeCompletion !== undefined &&
+              (event.nativeCompletion.attemptId !== input.attempt.id ||
+                event.providerThreadId !== input.providerThread.id)
+            )
+              return { event, accepted: false };
+            if (pauseTracked && event.nativeCompletion === undefined) {
+              const turn = yield* Ref.get(latestRootProviderTurn);
+              // An unsupported adapter can finish naturally if it recorded the exact
+              // native turn as completed. Its synthetic interrupt is never sufficient.
+              if (
+                !retainLateNativeTurn &&
+                event.status === "completed" &&
+                turn?.id === event.providerTurnId &&
+                turn.providerThreadId === event.providerThreadId &&
+                turn.runAttemptId === input.attempt.id &&
+                turn.nativeTurnRef !== null &&
+                turn.status === "completed"
+              ) {
+                event = { ...event, nativeCompletion: { attemptId: input.attempt.id } };
+              } else if (yield* input.isAgentTeamPaused?.() ?? Effect.succeed(false)) {
+                return { event, accepted: false };
+              }
+            }
+          }
           const previous = yield* Ref.get(eventRouting);
           const [accepted, routing] = routeProviderEvent(event, routeIdentity, previous);
           yield* Ref.set(eventRouting, routing);
@@ -1967,7 +2093,15 @@ export const layer: Layer.Layer<
               ]),
             );
             storedEventCount = stored;
-            if (!owned) {
+            const paused = yield* input.isAgentTeamPaused?.() ?? Effect.succeed(false);
+            if (paused && retainLateNativeTurn) {
+              yield* Ref.get(latestProviderThread).pipe(
+                Effect.flatMap((providerThread) =>
+                  interruptPausedAgentTeamTurn(input.session, providerThread, startedRootTurn),
+                ),
+                Effect.forkIn(scope),
+              );
+            } else if (!owned && !paused) {
               yield* Ref.get(latestProviderThread).pipe(
                 Effect.flatMap((providerThread) =>
                   input.session.interruptTurn({
@@ -2047,7 +2181,33 @@ export const layer: Layer.Layer<
               event.type === "idle_flush"
                 ? flushIdleAssistantText(event.at)
                 : Effect.gen(function* () {
-                    yield* ingestEvent(yield* routeEvent(event));
+                    if (event.type === "turn.start_rejected") {
+                      if (
+                        !retainLateNativeTurn ||
+                        event.threadId !== input.run.threadId ||
+                        event.runId !== input.run.id ||
+                        event.attemptId !== input.attempt.id ||
+                        event.providerThreadId !== input.providerThread.id ||
+                        (yield* Ref.get(latestRootProviderTurn)) !== null ||
+                        (yield* Ref.get(rootTerminalSeen))
+                      )
+                        return;
+                      const failure =
+                        event.failure ??
+                        makeProviderFailure({
+                          message: "The provider rejected the turn after its start timed out.",
+                          class: "provider_error",
+                        });
+                      const terminal = makeFailedTerminalEvent(
+                        failure,
+                        (yield* Ref.get(latestTurnItemOrdinal)) + 1,
+                      );
+                      yield* finalizeRootRun(terminal, undefined, true);
+                      yield* Ref.set(terminalEvent, terminal);
+                      yield* Ref.set(rootTerminalSeen, true);
+                    } else {
+                      yield* ingestEvent(yield* routeEvent(event));
+                    }
                   }),
             Effect.gen(function* () {
               if (yield* agentTurnsSettled) yield* endPreviewActivity;
@@ -2144,8 +2304,11 @@ export const layer: Layer.Layer<
                   }
                   const providerThread = yield* Ref.get(latestProviderThread);
                   // Stop background work too; the failed consumer cannot persist terminal events.
+                  const pausePending = yield* (
+                    input.isAgentTeamPaused?.() ?? Effect.succeed(false)
+                  ).pipe(Effect.orElseSucceed(() => true));
                   const abandonedProviderTurn =
-                    routing.rootProviderTurnId !== null && !routing.rootTurnEnded
+                    !pausePending && routing.rootProviderTurnId !== null && !routing.rootTurnEnded
                       ? yield* input.session
                           .interruptTurn({
                             providerThread,
@@ -2303,6 +2466,7 @@ export const layer: Layer.Layer<
                 restartContinuationOfRunId: input.run.restartContinuationOfRunId,
               }),
           attemptId: input.attemptId,
+          ...(retainLateNativeTurn ? { retainLateNativeTurn: true as const } : {}),
           rootNodeId: input.rootNode.id,
           providerThread: input.providerThread,
           message: input.message,
@@ -2310,20 +2474,65 @@ export const layer: Layer.Layer<
           runtimePolicy: input.runtimePolicy,
           ...(appContext.length === 0 ? {} : { appContext }),
         };
-        // Check after the context read: ingestion can settle the run while
-        // it awaits. A failed ownership read fails the start below.
+        const teamPaused = yield* (input.isAgentTeamPaused?.() ?? Effect.succeed(false)).pipe(
+          Effect.onError(() => Fiber.interrupt(providerEventFiber)),
+          Effect.tapError(() => settleAgentTeamAttempt(input)),
+          Effect.mapError(
+            (cause) =>
+              new RunExecutionStartError({
+                commandId: input.commandId,
+                runId: input.run.id,
+                cause,
+              }),
+          ),
+        );
+        if (teamPaused) {
+          yield* Fiber.interrupt(providerEventFiber);
+          yield* writeFinalRunEvents({
+            run: input.run,
+            rootNode: input.rootNode,
+            checkpointScope: input.checkpointScope,
+            providerThread: input.providerThread,
+            attempt: input.attempt,
+            writeIfRunCurrent: { activeAttemptId: input.attempt.id, expectedStatus: "running" },
+            terminal: {
+              type: "turn.terminal",
+              driver: input.session.driver,
+              providerThreadId: input.providerThread.id,
+              providerTurnId: failedProviderTurnId,
+              runOrdinal: input.run.ordinal,
+              status: "interrupted",
+              failure: null,
+              threadDisposition: "reusable",
+              reason: "Agent team paused before provider start.",
+            },
+            failureItemPersisted: false,
+            noNativeTurnStarted: true,
+            refreshAfterTurn,
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new RunExecutionStartError({
+                  commandId: input.commandId,
+                  runId: input.run.id,
+                  cause,
+                }),
+            ),
+          );
+          return;
+        }
+
+        // Recheck ownership after the context and team-pause reads.
         const shouldStart =
           input.shouldStartProviderTurn === undefined
             ? Exit.succeed(true)
             : yield* Effect.exit(input.shouldStartProviderTurn());
         if (Exit.isSuccess(shouldStart) && !shouldStart.value) {
           yield* Fiber.interrupt(providerEventFiber);
+          yield* settleUnsentAttempt;
           return;
         }
 
-        const compact =
-          input.message.attachments.length === 0 &&
-          input.message.text.trim().toLowerCase() === "/compact";
         const { message: _message, ...resumeInput } = turnInput;
         const startTurn =
           input.resume === true
@@ -2380,8 +2589,16 @@ export const layer: Layer.Layer<
               Effect.forkDetach,
             ),
           ),
-          Effect.catchCause((cause) =>
-            Effect.logError("orchestration V2 provider turn start failed", {
+          Effect.catchCause((cause) => {
+            const outcome = nativeStartError(Cause.squash(cause));
+            if (retainLateNativeTurn && outcome === "awaiting") {
+              // A timed-out acknowledgement can still be followed by the native turn.
+              return Effect.logWarning("Agent team is awaiting the native provider start", {
+                runId: input.run.id,
+                cause,
+              });
+            }
+            return Effect.logError("orchestration V2 provider turn start failed", {
               runId: input.run.id,
               cause,
             }).pipe(
@@ -2411,6 +2628,9 @@ export const layer: Layer.Layer<
                             latestItemOrdinal + 1,
                           ),
                           failureItemPersisted: false,
+                          noNativeTurnStarted:
+                            Exit.isFailure(shouldStart) ||
+                            (retainLateNativeTurn && outcome === "rejected"),
                           refreshAfterTurn,
                         }),
                       ),
@@ -2426,8 +2646,8 @@ export const layer: Layer.Layer<
                     cause: { start: cause, write: writeCause },
                   }),
               ),
-            ),
-          ),
+            );
+          }),
         );
       }),
     } satisfies RunExecutionServiceV2Shape);

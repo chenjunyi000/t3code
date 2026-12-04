@@ -216,6 +216,15 @@ export const ProviderAdapterV2Event = Schema.Union([
     plan: OrchestrationV2PlanArtifact,
   }),
   Schema.Struct({
+    type: Schema.Literal("turn.start_rejected"),
+    driver: ProviderDriverKind,
+    threadId: ThreadId,
+    providerThreadId: ProviderThreadId,
+    runId: RunId,
+    attemptId: RunAttemptId,
+    failure: Schema.optional(OrchestrationV2ProviderFailure),
+  }),
+  Schema.Struct({
     type: Schema.Literal("turn.terminal"),
     driver: ProviderDriverKind,
     providerThreadId: ProviderThreadId,
@@ -228,6 +237,8 @@ export const ProviderAdapterV2Event = Schema.Union([
     /** The provider dropped this turn's request before persisting it to native history. */
     promptDropped: Schema.optional(Schema.Literal(true)),
     retainedRuntimeRequestIds: Schema.optional(Schema.Array(RuntimeRequestId)),
+    /** Present only when the provider confirmed this exact native attempt ended. */
+    nativeCompletion: Schema.optional(Schema.Struct({ attemptId: RunAttemptId })),
   }),
   Schema.Struct({
     type: Schema.Literal("turn.terminal"),
@@ -247,6 +258,8 @@ export const ProviderAdapterV2Event = Schema.Union([
     promptDropped: Schema.optional(Schema.Literal(true)),
     /** Child turns outlive root failure and report their own terminals; otherwise open children settle. */
     childTurnsContinue: Schema.optional(Schema.Literal(true)),
+    /** Present only when the provider confirmed this exact native attempt ended. */
+    nativeCompletion: Schema.optional(Schema.Struct({ attemptId: RunAttemptId })),
     retainedRuntimeRequestIds: Schema.optional(Schema.Array(RuntimeRequestId)),
   }),
 ]);
@@ -598,6 +611,8 @@ export interface ProviderAdapterV2TurnInput {
   readonly providerTurnOrdinal: number;
   readonly restartContinuationOfRunId?: RunId;
   readonly resume?: true;
+  /** Preserve the attempt and its events if the native start acknowledgement times out. */
+  readonly retainLateNativeTurn?: true;
   readonly attemptId: RunAttemptId;
   readonly rootNodeId: NodeId;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -648,6 +663,8 @@ export interface ProviderAdapterV2InterruptInput {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly providerTurnId: ProviderTurnId;
   readonly requestRuntimeRestart?: boolean;
+  readonly requireNativeSettlement?: true;
+  readonly attemptId?: RunAttemptId;
 }
 
 export interface ProviderAdapterV2RuntimeRequestResponseInput {
@@ -793,6 +810,8 @@ export interface ProviderAdapterV2SessionRuntime {
    * must keep Waiting.
    */
   readonly backgroundTasksEndWithProcess?: true;
+  /** Supports attempt-scoped native interruption and late native turn events. */
+  readonly supportsNativePause?: true;
   readonly getModelContextWindow?: (
     modelSelection: ModelSelection,
     cwd?: string | null,

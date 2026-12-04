@@ -3673,15 +3673,6 @@ describe("OrchestratorMcpService provider resolution", () => {
           layerRegistry,
           { databaseLayer: layerDatabase, runEffectWorker: false },
         );
-        const layerSettings = ServerSettings.layerTest({
-          providerInstances: {
-            [codexInstanceId]: { driver: "codex", enabled: true },
-            [altInstanceId]: { driver: "codex", enabled: true },
-          },
-          projectSettingsOverrides: {
-            [projectId]: { providerInstances: { [codexInstanceId]: { enabled: parentEnabled } } },
-          },
-        });
         const layerThreads = ThreadManagementService.layer.pipe(
           Layer.provideMerge(layerOrchestrator),
           Layer.provide(
@@ -3691,7 +3682,6 @@ describe("OrchestratorMcpService provider resolution", () => {
             ),
           ),
           Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
-          Layer.provideMerge(layerSettings),
         );
         const layerTest = layerOrchestratorService.pipe(
           Layer.provideMerge(layerThreads),
@@ -3700,7 +3690,6 @@ describe("OrchestratorMcpService provider resolution", () => {
               NodeServices.layer,
               NodeCrypto.layer,
               layerRegistry,
-              layerSettings,
               providerRegistryLayer([
                 providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" }),
                 providerSnapshot({ instanceId: altInstanceId, driver, model: "gpt-5.5" }),
@@ -3716,6 +3705,15 @@ describe("OrchestratorMcpService provider resolution", () => {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const settings = yield* ServerSettings.ServerSettingsService;
+          yield* settings.updateSettings({
+            providerInstances: {
+              [codexInstanceId]: { driver, enabled: true },
+              [altInstanceId]: { driver, enabled: true },
+            },
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [codexInstanceId]: { enabled: parentEnabled } } },
+            },
+          });
           yield* orchestrator.dispatch({
             type: "thread.create",
             createdBy: "user",

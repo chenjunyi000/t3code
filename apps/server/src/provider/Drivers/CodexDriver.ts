@@ -67,6 +67,7 @@ import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
+const isProviderDriverError = Schema.is(ProviderDriverError);
 
 const DRIVER_KIND = ProviderDriverKind.make("codex");
 const CODEX_STANDALONE_HOME_PATTERN = /^(.*)\/packages\/standalone\//is;
@@ -421,7 +422,7 @@ export const CodexDriver: ProviderDriver<
         .pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.mapError((cause) =>
-            Schema.is(ProviderDriverError)(cause)
+            isProviderDriverError(cause)
               ? cause
               : new ProviderDriverError({
                   driver: DRIVER_KIND,

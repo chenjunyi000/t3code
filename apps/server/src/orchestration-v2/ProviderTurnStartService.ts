@@ -97,6 +97,8 @@ import {
   stoppedDelegatedTasksNote,
 } from "./RestartBackgroundNote.ts";
 
+type AgentTeamGeneration = NonNullable<ProviderTurnStartError["agentTeamGeneration"]>;
+
 export class ProviderTurnStartError extends Schema.TaggedError<ProviderTurnStartError>()(
   "ProviderTurnStartError",
   {
@@ -104,6 +106,9 @@ export class ProviderTurnStartError extends Schema.TaggedError<ProviderTurnStart
     cause: Schema.optional(Schema.Defect()),
     attemptId: Schema.optional(RunAttemptId),
     rootNodeId: Schema.optional(NodeId),
+    agentTeamGeneration: Schema.optional(
+      Schema.Struct({ rootRunId: RunId, generation: Schema.Int }),
+    ),
   },
 ) {}
 
@@ -383,6 +388,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly willRetry?: boolean;
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly failStartingRun: (input: {
+    readonly agentTeamGeneration?: AgentTeamGeneration;
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly attemptId: RunAttemptId;
@@ -584,6 +590,7 @@ export const layer: Layer.Layer<
         readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
         readonly signal: string;
         readonly status: "completed" | "failed";
+        readonly agentTeamGeneration?: AgentTeamGeneration | undefined;
         readonly now: DateTime.Utc;
         readonly startedAt?: DateTime.Utc;
         readonly providerInstanceId: OrchestrationV2Run["providerInstanceId"];
@@ -661,6 +668,9 @@ export const layer: Layer.Layer<
           runId,
           activeAttemptId: attempt.id,
           expectedStatus: "starting",
+          ...(input.agentTeamGeneration === undefined
+            ? {}
+            : { agentTeamGeneration: input.agentTeamGeneration }),
           events,
         });
         // A steering restart that cannot start still ends a run whose earlier turns counted.
@@ -681,7 +691,7 @@ export const layer: Layer.Layer<
         readonly runId: RunId;
         readonly willRetry?: boolean;
       },
-      captureStartingRun: (run: OrchestrationV2Run) => void,
+      captureStartingRun: (run: OrchestrationV2Run, generation?: AgentTeamGeneration) => void,
     ) {
       const { runId, threadId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
@@ -692,7 +702,18 @@ export const layer: Layer.Layer<
       if (run.status !== "starting") {
         return;
       }
-      captureStartingRun(run);
+      let agentTeamGeneration: AgentTeamGeneration | undefined;
+      if (run.agentTeam !== undefined) {
+        const root = yield* projectionStore.getAgentTeamRoot(run.agentTeam.rootRunId ?? run.id);
+        if (root === undefined || (root.agentTeamLifecycle?.status ?? "running") !== "running") {
+          return;
+        }
+        agentTeamGeneration = {
+          rootRunId: root.id,
+          generation: root.agentTeamLifecycle?.generation ?? 0,
+        };
+      }
+      captureStartingRun(run, agentTeamGeneration);
       const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
       const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
       const providerThread = projection.providerThreads.find(
@@ -825,6 +846,7 @@ export const layer: Layer.Layer<
             run,
             rootNode,
             attempt,
+            agentTeamGeneration,
             turnItems: projection.turnItems,
             signal: failed.signal,
             status: "failed",
@@ -852,6 +874,7 @@ export const layer: Layer.Layer<
           run,
           rootNode,
           attempt,
+          agentTeamGeneration,
           turnItems: projection.turnItems,
           signal: "expanded-input-too-long",
           status: "failed",
@@ -933,6 +956,7 @@ export const layer: Layer.Layer<
             run,
             rootNode,
             attempt,
+            agentTeamGeneration,
             turnItems: projection.turnItems,
             signal: isEmptyCompaction ? "empty-compaction" : "provider-sign-out",
             status,
@@ -1232,6 +1256,7 @@ export const layer: Layer.Layer<
           run,
           rootNode,
           attempt,
+          agentTeamGeneration,
           turnItems: projection.turnItems,
           signal: "empty-compaction",
           status: "failed",
@@ -2346,6 +2371,7 @@ export const layer: Layer.Layer<
       };
       const runningAttempt: OrchestrationV2RunAttempt = {
         ...attempt,
+        ...(agentTeamGeneration === undefined ? {} : { agentTeamNativeSettlement: "pending" }),
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
           ? {}
           : { nativeThreadId: runningProviderThread.nativeThreadRef.nativeId }),
@@ -2461,6 +2487,7 @@ export const layer: Layer.Layer<
         runId: run.id,
         activeAttemptId: attempt.id,
         expectedStatus: "starting",
+        ...(agentTeamGeneration === undefined ? {} : { agentTeamGeneration }),
         events,
       });
       if (!runningWrite.committed) {
@@ -2503,7 +2530,11 @@ export const layer: Layer.Layer<
         retryHandoff,
       };
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
-        function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
+        function* (
+          turnInput: Parameters<typeof session.startTurn>[0],
+          compact = false,
+          recovering = false,
+        ) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
           const delivery = yield* deliverContextHandoffs({
@@ -2523,7 +2554,19 @@ export const layer: Layer.Layer<
                 }),
             persist: persistHandoff,
           });
-          if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          if (!(yield* isCurrentAttemptInStatus("running"))) {
+            // Recovery follows an earlier provider call that may have sent the turn.
+            if (!recovering && runningAttempt.agentTeamNativeSettlement === "pending") {
+              yield* eventSink.settleAgentTeamAttempt({
+                eventId: yield* idAllocator.allocate.event({ threadId: run.threadId }),
+                threadId: run.threadId,
+                runId: run.id,
+                attemptId: runningAttempt.id,
+                providerThreadId: runningAttempt.providerThreadId,
+              });
+            }
+            return;
+          }
           const start = compact ? session.compactThread! : session.startTurn;
           // Like history, the side chat context waits for a turn that sends a prompt.
           const sideChatContext =
@@ -2738,7 +2781,7 @@ export const layer: Layer.Layer<
             deliveredItemIds: freshContext.deliveredItemIds,
             retryHandoff: yield* prepareRetryHandoff(freshContext),
           };
-          yield* startWithHandoffs({ ...turnInput, providerThread: recoveredThread });
+          yield* startWithHandoffs({ ...turnInput, providerThread: recoveredThread }, false, true);
           return recoveredThread;
         },
         Effect.mapError((cause) =>
@@ -2790,6 +2833,14 @@ export const layer: Layer.Layer<
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
+        ...(agentTeamGeneration === undefined
+          ? {}
+          : {
+              isAgentTeamPaused: () =>
+                projectionStore
+                  .getAgentTeamRoot(run.agentTeam?.rootRunId ?? run.id)
+                  .pipe(Effect.map((root) => root?.agentTeamLifecycle?.status === "paused")),
+            }),
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
         loadRunInterruptReason: runControls.loadRunInterruptReason,
@@ -2825,8 +2876,10 @@ export const layer: Layer.Layer<
     )(
       function* (input) {
         let startingRun: OrchestrationV2Run | undefined;
-        const captureStartingRun = (run: OrchestrationV2Run) => {
+        let agentTeamGeneration: AgentTeamGeneration | undefined;
+        const captureStartingRun = (run: OrchestrationV2Run, generation?: AgentTeamGeneration) => {
           startingRun = run;
+          agentTeamGeneration = generation;
         };
         return yield* Effect.gen(function* () {
           // Storage cleanup removes worktrees under the same lease. Only startup
@@ -2880,6 +2933,7 @@ export const layer: Layer.Layer<
                 new ProviderTurnStartError({
                   runId: input.runId,
                   cause: Cause.squash(cause),
+                  ...(agentTeamGeneration === undefined ? {} : { agentTeamGeneration }),
                   ...(startingRun?.activeAttemptId == null || startingRun.rootNodeId == null
                     ? {}
                     : {
@@ -2903,7 +2957,7 @@ export const layer: Layer.Layer<
     return ProviderTurnStartServiceV2.of({
       start: startWithWorkspaceLease,
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
-        function* ({ threadId, runId, attemptId, rootNodeId, message }) {
+        function* ({ threadId, runId, attemptId, rootNodeId, message, agentTeamGeneration }) {
           const projection = yield* projectionStore.getTurnStartContext(threadId, runId);
           const run = projection.runs.find((candidate) => candidate.id === runId);
           if (
@@ -2924,6 +2978,7 @@ export const layer: Layer.Layer<
             run,
             rootNode,
             attempt,
+            agentTeamGeneration,
             turnItems: projection.turnItems,
             signal: "provider-turn-start-failure",
             status: "failed",

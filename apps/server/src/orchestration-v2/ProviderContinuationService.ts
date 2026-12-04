@@ -56,7 +56,8 @@ function delegatedCompletionRetryKey(
     ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
   >,
 ): string {
-  return `${request.threadId}:${completion.parentRunId}:${completion.generation}:${completion.messageId}`;
+  const teamGeneration = "teamGeneration" in completion ? completion.teamGeneration : undefined;
+  return `${request.threadId}:${completion.parentRunId}:${completion.generation}:${completion.messageId}:${teamGeneration ?? ""}`;
 }
 
 export const layer = Layer.effectDiscard(
@@ -170,6 +171,11 @@ export const layer = Layer.effectDiscard(
             yield* clearRetryAttempt(retryKey);
             return;
           }
+          const completion = request.delegatedCompletion;
+          const teamGeneration =
+            "teamGeneration" in completion && typeof completion.teamGeneration === "number"
+              ? completion.teamGeneration
+              : undefined;
           const commandId = yield* ids.allocate.command({
             fixtureName: "delegated-completion",
             commandName: "dispatch",
@@ -189,6 +195,7 @@ export const layer = Layer.effectDiscard(
                 parentRunId: request.delegatedCompletion.parentRunId,
                 generation: delivery.generation,
                 taskIds: delivery.taskIds,
+                ...(teamGeneration === undefined ? {} : { teamGeneration }),
               },
             })
             .pipe(

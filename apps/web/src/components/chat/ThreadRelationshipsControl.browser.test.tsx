@@ -1,11 +1,21 @@
 import "~/index.css";
 import * as DateTime from "effect/DateTime";
 import {
+  AgentTeamProfileId,
+  CommandId,
   EnvironmentId,
+  EventId,
+  MessageId,
   NodeId,
+  OrchestrationV2DispatchCommandError,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
+  RunAttemptId,
+  RunId,
   ThreadId,
+  type AgentTeamLifecycle,
+  type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadFamily,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
@@ -20,6 +30,9 @@ import "~/index.css";
 const state = vi.hoisted(() => ({
   projection: null as unknown,
   commandSucceeds: false,
+  canResume: false,
+  pauseCommand: vi.fn(),
+  resumeCommand: vi.fn(),
   relatedShells: [] as unknown[],
   remoteShells: new Map<string, { title: string }>(),
   connectedEnvironment: null as EnvironmentId | null,
@@ -53,17 +66,38 @@ vi.mock(import("../../state/orchestration"), async (original) => {
   };
 });
 
+const teamPermissionAtom = vi.hoisted(() => ({}));
+vi.mock(import("../../state/threads"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    threadEnvironment: {
+      ...actual.threadEnvironment,
+      pauseAgentTeam: {
+        ...actual.threadEnvironment.pauseAgentTeam,
+        permissionAtom: (() => teamPermissionAtom) as never,
+      },
+      resumeAgentTeam: {
+        ...actual.threadEnvironment.resumeAgentTeam,
+        permissionAtom: (() => teamPermissionAtom) as never,
+      },
+    },
+  };
+});
+
 vi.mock(import("@effect/atom-react"), async (original) => ({
   ...(await original()),
-  useAtomValue: (() => false) as never,
+  useAtomValue: ((atom: unknown) => atom === teamPermissionAtom && state.canResume) as never,
 }));
 
 vi.mock(import("../../state/entities"), () => ({
   useReopenedRemoteTasks: () => new Set(),
   useQuietThreadShell: ((ref: { environmentId: EnvironmentId; threadId: ThreadId } | null) =>
     ref ? (state.remoteShells.get(`${ref.environmentId}/${ref.threadId}`) ?? null) : null) as never,
-  useQuietThreadProjection: ((ref: unknown) =>
-    ref === null ? null : { projection: state.projection }) as never,
+  useQuietThreadProjection: ((ref: { environmentId: EnvironmentId } | null) =>
+    ref === null
+      ? null
+      : { environmentId: ref.environmentId, projection: state.projection }) as never,
   useThreadRelationshipShells: (() =>
     state.projection === null
       ? []
@@ -92,13 +126,19 @@ vi.mock(import("../../lib/archivedThreadsState"), () => ({
   })) as never,
 }));
 vi.mock(import("../../state/use-atom-command"), () => ({
-  useAtomCommand: (() => async () =>
-    state.commandSucceeds
-      ? AsyncResult.success(undefined)
-      : AsyncResult.failure(Cause.fail(new Error("Connection lost")))) as never,
+  useAtomCommand: ((command: { label: string }) =>
+    command.label === "environment-data:commands:thread:pause-agent-team"
+      ? state.pauseCommand
+      : command.label === "environment-data:commands:thread:resume-agent-team"
+        ? state.resumeCommand
+        : async () =>
+            state.commandSucceeds
+              ? AsyncResult.success(undefined)
+              : AsyncResult.failure(Cause.fail(new Error("Connection lost")))) as never,
 }));
 
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { applyOrchestrationV2ProjectionEvent } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 
 import { act, fakeTimers, render } from "../../../test/render";
 import { isMacPlatform } from "../../lib/utils";
@@ -114,6 +154,9 @@ const threadId = ThreadId.make("fork");
 function setup() {
   useRightPanelStore.setState(useRightPanelStore.getInitialState());
   state.commandSucceeds = false;
+  state.canResume = false;
+  state.pauseCommand.mockReset();
+  state.resumeCommand.mockReset();
   state.relatedShells = [];
   state.remoteShells.clear();
   state.connectedEnvironment = null;
@@ -136,6 +179,279 @@ function setup() {
     providerSessions: [{ id: "session", status: "ready" }],
   };
 }
+
+function teamProjection(lifecycle: AgentTeamLifecycle) {
+  const projection = makeThreadProjectionFixture();
+  const { id, modelSelection, providerInstanceId } = projection.thread;
+  const rootRunId = RunId.make("team-root");
+  return {
+    ...projection,
+    runs: [
+      {
+        id: rootRunId,
+        threadId: id,
+        ordinal: 1,
+        agentTeamLifecycle: lifecycle,
+        agentTeam: {
+          profileId: AgentTeamProfileId.make("team_review"),
+          rootRunId,
+          profile: {
+            name: "Review team",
+            lead: modelSelection,
+            workers: [modelSelection],
+            maxParallelWorkers: 2,
+          },
+        },
+        providerInstanceId,
+        modelSelection,
+        providerThreadId: null,
+        userMessageId: MessageId.make("team-message"),
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "completed",
+        requestedAt: projection.updatedAt,
+        startedAt: projection.updatedAt,
+        completedAt: projection.updatedAt,
+        checkpointId: null,
+        contextHandoffId: null,
+      },
+    ],
+  } satisfies OrchestrationV2ThreadProjection;
+}
+
+function teamPanel(projection: OrchestrationV2ThreadProjection) {
+  return (
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={projection.thread.id}
+      showLineage
+      showSideChats
+    />
+  );
+}
+
+it("opens the lineage section for a named team before any task is delegated, in Chinese", async () => {
+  setup();
+  state.canResume = true;
+  const projection = teamProjection({ status: "interrupted", generation: 2 });
+  state.projection = projection;
+
+  await using screen = await render(teamPanel(projection), { locale: "zh" });
+
+  await expect.element(screen.getByText("Review team", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("团队已中断", { exact: true })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "恢复团队" })).toBeEnabled();
+  await expect.element(screen.getByText("并行成员上限 · 2", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("暂无可显示的直属委派任务。")).toBeVisible();
+});
+
+it("shows interruption after refresh and resumes the canonical root until the stream confirms it", async () => {
+  setup();
+  state.canResume = true;
+  const projection = teamProjection({ status: "interrupted", generation: 2 });
+  const root = projection.runs[0]!;
+  const { agentTeamLifecycle: _lifecycle, ...runFields } = root;
+  const continuation = {
+    ...runFields,
+    id: RunId.make("continuation"),
+    ordinal: 2,
+  };
+  state.projection = { ...projection, runs: [continuation] };
+  await using screen = await render(teamPanel(projection));
+  await expect.element(screen.getByText("Review team")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Resume team" })).not.toBeInTheDocument();
+
+  const refreshed = { ...projection, runs: [root, continuation] };
+  state.projection = refreshed;
+  await screen.rerender(teamPanel(refreshed));
+  const resume = screen.getByRole("button", { name: "Resume team" });
+  await expect.element(screen.getByText("Team interrupted")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /pause/i })).not.toBeInTheDocument();
+
+  const reply = Promise.withResolvers<unknown>();
+  state.resumeCommand.mockReturnValueOnce(reply.promise);
+  await resume.click();
+  expect(state.resumeCommand).toHaveBeenCalledExactlyOnceWith({
+    environmentId,
+    input: { threadId: root.threadId, rootRunId: root.id, expectedGeneration: 2 },
+  });
+  const pending = screen.getByRole("button", { name: "Resuming team…" });
+  await expect.element(pending).toBeDisabled();
+  await act(() => reply.resolve(AsyncResult.success({ sequence: 1 })));
+  await expect.element(screen.getByRole("button", { name: "Resume requested" })).toBeDisabled();
+
+  const streamed = applyOrchestrationV2ProjectionEvent(refreshed, {
+    type: "run.updated",
+    id: EventId.make("team-resumed"),
+    threadId: root.threadId,
+    runId: root.id,
+    providerInstanceId: root.providerInstanceId,
+    occurredAt: projection.updatedAt,
+    payload: { ...root, agentTeamLifecycle: { status: "running", generation: 3 } },
+  })!;
+  state.projection = streamed;
+  await screen.rerender(teamPanel(streamed));
+  await expect.element(screen.getByText("Team interrupted")).not.toBeInTheDocument();
+  await expect.element(pending).not.toBeInTheDocument();
+  await expect.element(resume).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Pause team" })).toBeEnabled();
+});
+
+it("waits for the projected pause and persists it on reload while the provider settles", async () => {
+  setup();
+  state.canResume = true;
+  const projection = teamProjection({ status: "running", generation: 4 });
+  const root = projection.runs[0]!;
+  const { agentTeamLifecycle: _lifecycle, ...runFields } = root;
+  const continuation = { ...runFields, id: RunId.make("team-continuation"), ordinal: 2 };
+  const attempt: OrchestrationV2RunAttempt = {
+    id: RunAttemptId.make("active-team-attempt"),
+    runId: continuation.id,
+    attemptOrdinal: 1,
+    rootNodeId: NodeId.make("team-node"),
+    providerInstanceId: root.providerInstanceId,
+    providerThreadId: ProviderThreadId.make("team-provider-thread"),
+    providerTurnId: null,
+    reason: "initial",
+    status: "interrupted",
+    startedAt: projection.updatedAt,
+    completedAt: projection.updatedAt,
+    agentTeamNativeSettlement: "pending",
+  };
+  const initial = { ...projection, runs: [root, continuation], attempts: [attempt] };
+  state.projection = initial;
+  const reply = Promise.withResolvers<unknown>();
+  state.pauseCommand.mockReturnValueOnce(reply.promise);
+  const paused = applyOrchestrationV2ProjectionEvent(initial, {
+    type: "run.updated",
+    id: EventId.make("team-paused"),
+    threadId: root.threadId,
+    runId: root.id,
+    providerInstanceId: root.providerInstanceId,
+    occurredAt: projection.updatedAt,
+    payload: { ...root, agentTeamLifecycle: { status: "paused", generation: 5 } },
+  })!;
+
+  {
+    await using screen = await render(teamPanel(initial), { locale: "zh" });
+    await screen.getByRole("button", { name: "暂停团队" }).click();
+    expect(state.pauseCommand).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      input: { threadId: root.threadId, rootRunId: root.id, expectedGeneration: 4 },
+    });
+    await expect.element(screen.getByRole("button", { name: "正在暂停团队…" })).toBeDisabled();
+    await act(() => reply.resolve(AsyncResult.success({ sequence: 1 })));
+    await expect.element(screen.getByRole("button", { name: "已请求暂停" })).toBeDisabled();
+    await expect.element(screen.getByText("团队已暂停", { exact: true })).not.toBeInTheDocument();
+    state.projection = paused;
+    await screen.rerender(teamPanel(paused));
+    await expect.element(screen.getByText("团队已暂停", { exact: true })).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "恢复团队" })).toBeDisabled();
+  }
+
+  await using screen = await render(teamPanel(paused));
+  const waiting = screen.getByText(
+    "Waiting for the provider to confirm that team turns have ended.",
+  );
+  const resume = screen.getByRole("button", { name: "Resume team" });
+  await expect.element(waiting).toBeVisible();
+  await expect.element(resume).toBeDisabled();
+  const settled = applyOrchestrationV2ProjectionEvent(paused, {
+    type: "run-attempt.updated",
+    id: EventId.make("provider-settled"),
+    threadId: root.threadId,
+    runId: continuation.id,
+    providerInstanceId: root.providerInstanceId,
+    occurredAt: projection.updatedAt,
+    payload: { ...attempt, agentTeamNativeSettlement: "settled" },
+  })!;
+  state.projection = settled;
+  await screen.rerender(teamPanel(settled));
+  await expect.element(waiting).not.toBeInTheDocument();
+  await expect.element(resume).toBeEnabled();
+});
+
+it("hides pause for read-only users and picks up a new generation after a stale request", async () => {
+  setup();
+  const running = teamProjection({ status: "running", generation: 4 });
+  state.projection = running;
+  await using screen = await render(teamPanel(running));
+  const pause = screen.getByRole("button", { name: "Pause team" });
+  await expect.element(pause).not.toBeInTheDocument();
+  expect(state.pauseCommand).not.toHaveBeenCalled();
+
+  state.canResume = true;
+  await screen.rerender(teamPanel(running));
+  state.pauseCommand.mockResolvedValueOnce(
+    AsyncResult.failure(
+      Cause.fail(
+        new OrchestrationV2DispatchCommandError({
+          commandId: CommandId.make("stale-pause"),
+          commandType: "agent-team.pause",
+          message: "The named agent team's status or generation changed.",
+        }),
+      ),
+    ),
+  );
+  await pause.click();
+  await expect.element(screen.getByRole("alert")).toHaveTextContent("Could not pause team");
+  const refreshed = teamProjection({ status: "running", generation: 6 });
+  state.projection = refreshed;
+  await screen.rerender(teamPanel(refreshed));
+  await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+  state.pauseCommand.mockResolvedValueOnce(AsyncResult.success({ sequence: 2 }));
+  await pause.click();
+  expect(state.pauseCommand).toHaveBeenLastCalledWith({
+    environmentId,
+    input: { threadId: running.thread.id, rootRunId: running.runs[0]!.id, expectedGeneration: 6 },
+  });
+});
+
+it("explains a resume blocked by provider settlement outside the current projection", async () => {
+  setup();
+  state.canResume = true;
+  const projection = teamProjection({ status: "paused", generation: 5 });
+  state.projection = projection;
+  state.resumeCommand.mockResolvedValueOnce(
+    AsyncResult.failure(
+      Cause.fail(
+        new OrchestrationV2DispatchCommandError({
+          commandId: CommandId.make("blocked-resume"),
+          commandType: "agent-team.resume",
+          message: "The provider has not confirmed that all agent team turns have ended.",
+        }),
+      ),
+    ),
+  );
+  await using screen = await render(teamPanel(projection));
+  const resume = screen.getByRole("button", { name: "Resume team" });
+  await resume.click();
+  await expect
+    .element(screen.getByRole("alert"))
+    .toHaveTextContent(
+      "Resume was blocked while awaiting provider confirmation. Try again shortly.",
+    );
+  await expect.element(screen.getByText("Team paused")).toBeVisible();
+  await expect.element(resume).toBeEnabled();
+});
+
+it("hides resume from read-only users and allows retry after a failed request", async () => {
+  setup();
+  const projection = teamProjection({ status: "interrupted", generation: 2 });
+  state.projection = projection;
+  await using screen = await render(teamPanel(projection));
+  const resume = screen.getByRole("button", { name: "Resume team" });
+  await expect.element(screen.getByText("Team interrupted")).toBeVisible();
+  await expect.element(resume).not.toBeInTheDocument();
+  expect(state.resumeCommand).not.toHaveBeenCalled();
+
+  state.canResume = true;
+  await screen.rerender(teamPanel(projection));
+  state.resumeCommand.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Rejected"))));
+  await resume.click();
+  await expect.element(screen.getByRole("alert")).toHaveTextContent("Could not resume team");
+  await expect.element(resume).toBeEnabled();
+});
 
 it.each([
   ["merge", "Could not merge back"],

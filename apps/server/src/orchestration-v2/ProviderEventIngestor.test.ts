@@ -912,7 +912,7 @@ layer("ProviderEventIngestorV2", (it) => {
   );
 
   it.effect(
-    "treats successful provider terminal markers as non-persisted orchestration control signals",
+    "treats successful terminal markers and start rejections as non-persisted control signals",
     () =>
       Effect.gen(function* () {
         const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
@@ -951,6 +951,26 @@ layer("ProviderEventIngestorV2", (it) => {
         });
 
         assert.deepEqual(normalized, []);
+
+        const rejected = yield* ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          event: {
+            type: "turn.start_rejected",
+            driver: CODEX_DRIVER,
+            threadId,
+            providerThreadId: idAllocator.derive.providerThread({
+              driver: CODEX_DRIVER,
+              nativeThreadId: "native-thread",
+            }),
+            runId: RunId.make("run:provider-event-terminal"),
+            attemptId: RunAttemptId.make("attempt:provider-event-terminal"),
+            failure: makeProviderFailure({ message: "Start rejected", class: "provider_error" }),
+          },
+        });
+
+        assert.deepEqual(rejected, []);
       }),
   );
 

@@ -1,4 +1,5 @@
 import {
+  AgentTeamProfileId,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -6,11 +7,14 @@ import {
   EventId,
   MessageId,
   NodeId,
+  ProviderDriverKind,
   RunId,
+  ThreadId,
   TurnItemId,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
@@ -26,11 +30,169 @@ import {
   createEnvironmentThreadDetailAtoms,
   deriveWorkspaceMutationId,
   sameThreadStructure,
+  selectThreadTeamRun,
 } from "./threadDetail.ts";
+import { threadKey } from "./entities.ts";
 import { mergeOlderHistoryIntoProjection } from "./threadHistoryMerge.ts";
 import { EMPTY_ENVIRONMENT_THREAD_STATE } from "./threadState.ts";
 
 const later = DateTime.makeUnsafe("2026-06-20T00:00:01.000Z");
+
+it("counts visible direct delegations from the selected team root across continuation runs", () => {
+  const ref = { environmentId: EnvironmentId.make("environment-1"), threadId: v2ThreadId };
+  const { modelSelection, providerInstanceId } = v2Projection.thread;
+  const rootId = RunId.make("root");
+  const snapshot = {
+    profileId: AgentTeamProfileId.make("team_review"),
+    profile: { name: "Review at dispatch", lead: modelSelection, workers: [modelSelection] },
+    rootRunId: rootId,
+  };
+  const root: OrchestrationV2Run = {
+    id: rootId,
+    threadId: ref.threadId,
+    ordinal: 1,
+    agentTeam: snapshot,
+    agentTeamLifecycle: { status: "interrupted", generation: 3 },
+    providerInstanceId,
+    modelSelection,
+    providerThreadId: null,
+    userMessageId: MessageId.make("team-message"),
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "completed",
+    requestedAt: v2Now,
+    startedAt: v2Now,
+    completedAt: v2Now,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  const otherRootId = RunId.make("other-root");
+  const other = {
+    ...root,
+    id: otherRootId,
+    ordinal: 2,
+    agentTeam: { ...snapshot, rootRunId: otherRootId },
+  };
+  const { agentTeamLifecycle: _lifecycle, ...runFields } = root;
+  const continuation = {
+    ...runFields,
+    id: RunId.make("continuation"),
+    ordinal: 3,
+    status: "running",
+  } as const;
+  const task = (
+    id: string,
+    runId: RunId,
+    status: OrchestrationV2Subagent["status"],
+  ): OrchestrationV2Subagent => ({
+    id: NodeId.make(id),
+    childThreadId: ThreadId.make(id),
+    threadId: ref.threadId,
+    runId,
+    parentNodeId: NodeId.make("parent"),
+    origin: "app_owned",
+    createdBy: "agent",
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId,
+    providerThreadId: null,
+    nativeTaskRef: null,
+    prompt: "",
+    title: null,
+    model: null,
+    status,
+    result: null,
+    startedAt: v2Now,
+    completedAt: null,
+    updatedAt: v2Now,
+  });
+  const detail = {
+    environmentId: ref.environmentId,
+    projection: {
+      ...v2Projection,
+      runs: [continuation, other, root],
+      subagents: [
+        task("earlier", rootId, "completed"),
+        task("open", continuation.id, "running"),
+        task("failed", continuation.id, "failed"),
+        task("stopped", continuation.id, "interrupted"),
+        task("hidden", continuation.id, "running"),
+        task("other-team-run", other.id, "running"),
+        { ...task("native", continuation.id, "running"), origin: "provider_native" as const },
+        { ...task("nested", continuation.id, "running"), threadId: ThreadId.make("child") },
+      ],
+    },
+  };
+  const hidden = new Set([threadKey({ ...ref, threadId: ThreadId.make("hidden") })]);
+  const selected = selectThreadTeamRun(ref, detail, hidden);
+  expect(selected?.rootRunId).toBe(rootId);
+  expect(selected?.snapshot).toBe(continuation.agentTeam);
+  expect(selected?.lifecycle).toEqual({ status: "interrupted", generation: 3 });
+  expect(selected?.pause).toBeNull();
+  expect(selected?.resume).toEqual({
+    threadId: ref.threadId,
+    rootRunId: rootId,
+    expectedGeneration: 3,
+  });
+  expect(selected?.tasks.map(({ id }) => id)).toEqual(["earlier", "open", "failed", "stopped"]);
+  expect(selected?.counts).toEqual({ unfinished: 1, completed: 1, failed: 1, stopped: 1 });
+  expect(
+    selectThreadTeamRun({ ...ref, environmentId: EnvironmentId.make("other") }, detail, hidden),
+  ).toBeNull();
+
+  const missingRoot = { ...detail.projection, runs: [continuation, other] };
+  expect(selectThreadTeamRun(ref, { ...detail, projection: missingRoot }, hidden)).toMatchObject({
+    lifecycle: null,
+    pause: null,
+    resume: null,
+  });
+  expect(
+    selectThreadTeamRun(
+      ref,
+      {
+        ...detail,
+        projection: {
+          ...detail.projection,
+          thread: { ...detail.projection.thread, archivedAt: v2Now },
+        },
+      },
+      hidden,
+    )?.resume,
+  ).toBeNull();
+
+  const resumed = applyOrchestrationV2ProjectionEvent(detail.projection, {
+    id: EventId.make("team-resumed"),
+    type: "run.updated",
+    threadId: ref.threadId,
+    runId: rootId,
+    providerInstanceId,
+    occurredAt: later,
+    payload: { ...root, agentTeamLifecycle: { status: "running", generation: 4 } },
+  })!;
+  expect(sameThreadStructure(detail.projection, resumed)).toBe(false);
+  expect(selectThreadTeamRun(ref, { ...detail, projection: resumed }, hidden)).toMatchObject({
+    lifecycle: { status: "running", generation: 4 },
+    pause: { threadId: ref.threadId, rootRunId: rootId, expectedGeneration: 4 },
+    resume: null,
+  });
+
+  const legacy = { ...detail.projection, runs: [continuation, other, runFields] };
+  expect(selectThreadTeamRun(ref, { ...detail, projection: legacy }, hidden)).toMatchObject({
+    lifecycle: { status: "running", generation: 0 },
+    pause: { threadId: ref.threadId, rootRunId: rootId, expectedGeneration: 0 },
+    resume: null,
+    settling: false,
+  });
+  expect(
+    selectThreadTeamRun(
+      ref,
+      {
+        ...detail,
+        projection: { ...legacy, thread: { ...legacy.thread, archivedAt: v2Now } },
+      },
+      hidden,
+    )?.pause,
+  ).toBeNull();
+});
 
 const assistant: OrchestrationV2TurnItem = {
   id: TurnItemId.make("item-assistant"),

@@ -689,6 +689,9 @@ export const layer: Layer.Layer<
             case "prompt_suggestion.updated":
               // The session manager handles these before ingestion.
               return [];
+            case "turn.start_rejected":
+              // RunExecutionService handles rejection for the matching run attempt.
+              return [];
             case "turn.terminal":
               const dismissed = yield* dismissNativeUserInputs(
                 input,

@@ -3756,6 +3756,321 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect.each(["acknowledged", "rejected"] as const)(
+    "settles an ambiguous exact start only from native completion after Stop is %s",
+    (stop) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "late-exact-thread";
+        const nativeTurnId = "late-exact-turn";
+        const prompt = "Continue working.";
+        const attemptId = RunAttemptId.make("first-exact-attempt");
+        const written = yield* Deferred.make<void>();
+        const allowStart = yield* Deferred.make<void>();
+        const completionReached = yield* Deferred.make<void>();
+        const allowCompletion = yield* Deferred.make<void>();
+        const previousTurnId = "previous-exact-turn";
+        const previous = codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId: previousTurnId,
+          prompt,
+        });
+        const preamble = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt });
+        const lateStart =
+          stop === "acknowledged" ? preamble.at(-1)! : withReplayRequestId(preamble[6]!, 4);
+        const nativeStatus = stop === "acknowledged" ? "interrupted" : "completed";
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: `late-exact-turn-${stop}`,
+            entries: [
+              ...previous,
+              {
+                type: "emit_inbound",
+                label: "previous completion",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: previousTurnId, status: "completed" }),
+                  },
+                },
+              },
+              withReplayRequestId(preamble[5]!, 4),
+              {
+                type: "emit_inbound",
+                label: "duplicate previous start",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: previousTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              lateStart,
+              {
+                type: "expect_outbound",
+                label: "turn/interrupt",
+                frame: {
+                  id: 5,
+                  method: "turn/interrupt",
+                  params: { threadId: nativeThreadId, turnId: nativeTurnId },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "interrupt response",
+                frame:
+                  stop === "acknowledged"
+                    ? { id: 5, result: {} }
+                    : { id: 5, error: { code: -32603, message: "Cannot interrupt right now." } },
+              },
+              {
+                type: "emit_inbound",
+                label: "native completion",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: nativeStatus }),
+                  },
+                },
+              },
+            ],
+          }),
+          undefined,
+          undefined,
+          undefined,
+          (entry) =>
+            entry.label === "duplicate previous start"
+              ? Deferred.succeed(written, undefined).pipe(
+                  Effect.andThen(Deferred.await(allowStart)),
+                )
+              : entry.label === "native completion"
+                ? Deferred.succeed(completionReached, undefined).pipe(
+                    Effect.andThen(Deferred.await(allowCompletion)),
+                  )
+                : Effect.void,
+        );
+        const previousAttemptId = RunAttemptId.make("previous-exact-attempt");
+        const previousInput = makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: previousAttemptId,
+          text: prompt,
+        });
+        yield* harness.runtime.startTurn(previousInput);
+        yield* harness.firstTerminal;
+        assert.isUndefined(harness.terminalEvents()[0]?.nativeCompletion);
+        const startInput = {
+          ...previousInput,
+          attemptId,
+          runOrdinal: 2,
+          providerTurnOrdinal: 2,
+          retainLateNativeTurn: true as const,
+        };
+        const start = yield* harness.runtime
+          .startTurn(startInput)
+          .pipe(Effect.flip, Effect.forkScoped);
+        yield* Deferred.await(written);
+        yield* TestClock.adjust("2 minutes");
+        assert.isTrue(
+          Predicate.isTagged((yield* Fiber.join(start)).cause, "CodexAppServerUnresponsiveError"),
+        );
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        const overlap = yield* harness.runtime
+          .startTurn({
+            ...startInput,
+            attemptId: RunAttemptId.make("overlapping-exact-attempt"),
+          })
+          .pipe(Effect.flip);
+        assert.match(String(overlap.cause), /unresolved turn start/);
+        yield* Deferred.succeed(allowStart, undefined);
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.runAttemptId === attemptId,
+          ),
+        );
+        const turns = harness.events.flatMap((event) =>
+          event.type === "provider_turn.updated" &&
+          event.providerTurn.runAttemptId !== previousAttemptId
+            ? [event.providerTurn]
+            : [],
+        );
+        assert.deepEqual(
+          turns.map((turn) => turn.runAttemptId),
+          [attemptId],
+        );
+        assert.equal(turns[0]?.nativeTurnRef?.nativeId, nativeTurnId);
+        const interruptInput = {
+          providerThread: harness.providerThread,
+          providerTurnId: turns[0]!.id,
+          requireNativeSettlement: true as const,
+          attemptId,
+        };
+        const wrongInterruptInput = {
+          ...interruptInput,
+          attemptId: RunAttemptId.make("overlapping-exact-attempt"),
+        };
+        const wrongAttempt = yield* harness.runtime
+          .interruptTurn(wrongInterruptInput)
+          .pipe(Effect.flip);
+        assert.instanceOf(wrongAttempt, ProviderAdapter.ProviderAdapterInterruptError);
+        assert.match(
+          String((wrongAttempt as ProviderAdapter.ProviderAdapterInterruptError).cause),
+          /not active/,
+        );
+        const stopFinished = yield* Deferred.make<void>();
+        const interrupt = yield* harness.runtime
+          .interruptTurn(interruptInput)
+          .pipe(
+            Effect.exit,
+            Effect.ensuring(Deferred.succeed(stopFinished, undefined)),
+            Effect.forkScoped,
+          );
+        yield* Deferred.await(completionReached);
+        if (stop === "rejected") {
+          assert.isTrue(Exit.isFailure(yield* Fiber.join(interrupt)));
+        } else {
+          yield* TestClock.adjust("0 millis");
+          assert.isFalse(yield* Deferred.isDone(stopFinished));
+        }
+        assert.lengthOf(harness.terminalEvents(), 1);
+        yield* Deferred.succeed(allowCompletion, undefined);
+        yield* harness.awaitTerminal(2);
+        if (stop === "acknowledged") assert.isTrue(Exit.isSuccess(yield* Fiber.join(interrupt)));
+        const terminal = harness.terminalEvents()[1];
+        assert.equal(terminal?.providerTurnId, interruptInput.providerTurnId);
+        assert.equal(terminal?.status, nativeStatus);
+        assert.deepEqual(terminal?.nativeCompletion, { attemptId });
+        assert.lengthOf(harness.terminalEvents(), 2);
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each([
+    "ordinary rejection",
+    "rejection",
+    "late rejection",
+    "connection loss",
+    "disposal",
+  ] as const)("releases an exact turn start correlation on %s", (settlement) =>
+    Effect.gen(function* () {
+      const pendingAfterScope = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const nativeThreadId = "discard-exact-thread";
+          const nativeTurnId = "discard-exact-turn";
+          const prompt = "Continue working.";
+          const sent = yield* Deferred.make<void>();
+          const allowOutcome = yield* Deferred.make<void>();
+          const earlyRejection = settlement === "rejection" || settlement === "ordinary rejection";
+          const harness = yield* makeCodexReplayHarness(
+            makeCodexReplayTranscript({
+              scenario: `discard-exact-${settlement}`,
+              entries: [
+                ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt }).slice(0, -2),
+                {
+                  type: "emit_inbound",
+                  label: "request observed",
+                  frame:
+                    settlement === "connection loss"
+                      ? { method: "t3/test/requestWritten", params: {} }
+                      : { id: 3, error: { code: -32602, message: "Invalid turn request." } },
+                },
+                ...(settlement === "connection loss"
+                  ? [{ type: "runtime_exit", status: "success" } as const]
+                  : []),
+              ],
+            }),
+            undefined,
+            undefined,
+            undefined,
+            (entry) =>
+              entry.label === "request observed"
+                ? Deferred.succeed(sent, undefined).pipe(
+                    Effect.andThen(earlyRejection ? Effect.void : Deferred.await(allowOutcome)),
+                  )
+                : Effect.void,
+          );
+          const startInput = {
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("discard-exact-attempt"),
+              text: prompt,
+            }),
+            ...(settlement === "ordinary rejection" ? {} : { retainLateNativeTurn: true as const }),
+          };
+          const rejectionEvents = () =>
+            harness.events.filter((event) => event.type === "turn.start_rejected");
+          const start = yield* harness.runtime
+            .startTurn(startInput)
+            .pipe(Effect.flip, Effect.forkScoped);
+          yield* Deferred.await(sent);
+          if (!earlyRejection) {
+            yield* TestClock.adjust("2 minutes");
+            assert.isTrue(
+              Predicate.isTagged(
+                (yield* Fiber.join(start)).cause,
+                "CodexAppServerUnresponsiveError",
+              ),
+            );
+            assert.isTrue(yield* harness.hasPendingBackgroundWork);
+            assert.isEmpty(rejectionEvents());
+            if (settlement === "late rejection") {
+              yield* Deferred.succeed(allowOutcome, undefined);
+              yield* harness.until(() => rejectionEvents().length > 0);
+              assert.isFalse(yield* harness.hasPendingBackgroundWork);
+              assert.lengthOf(rejectionEvents(), 1);
+              const [event] = rejectionEvents();
+              assert.include(event, {
+                driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+                threadId: startInput.threadId,
+                providerThreadId: startInput.providerThread.id,
+                runId: startInput.runId,
+                attemptId: startInput.attemptId,
+              });
+              assert.include(event?.failure, { code: "-32602", message: "Invalid turn request." });
+            } else if (settlement === "connection loss") {
+              yield* Deferred.succeed(allowOutcome, undefined);
+              yield* TestClock.adjust("0 millis");
+              assert.isFalse(yield* harness.hasPendingBackgroundWork);
+            }
+          } else {
+            assert.match(String((yield* Fiber.join(start)).cause), /Invalid turn request/);
+            assert.isFalse(yield* harness.hasPendingBackgroundWork);
+          }
+          assert.isEmpty(harness.terminalEvents());
+          if (settlement !== "late rejection") assert.isEmpty(rejectionEvents());
+          return harness.hasPendingBackgroundWork;
+        }),
+      );
+      assert.isFalse(yield* pendingAfterScope);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect.each(["subagent", "remote", "toggled-off"] as const)(
     "never samples a suggestion for a %s thread",
     (delegation) =>
@@ -14180,15 +14495,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ],
         }),
       );
-      yield* harness.runtime.startTurn(
-        makeCodexTestTurnInput({
+      yield* harness.runtime.startTurn({
+        ...makeCodexTestTurnInput({
           threadId: harness.threadId,
           providerThread: harness.providerThread,
           now: yield* DateTime.now,
           attemptId: RunAttemptId.make("attempt-unconfirmed-stop"),
           text: "work",
         }),
-      );
+        ...(ending === "its thread is unloaded" ? { retainLateNativeTurn: true as const } : {}),
+      });
       const stopping = yield* harness.runtime
         .interruptTurn({
           providerThread: harness.providerThread,
@@ -14246,6 +14562,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         harness.terminalEvents().map((event) => event.status),
         ["interrupted"],
       );
+      if (ending === "its thread is unloaded") {
+        assert.isUndefined(harness.terminalEvents()[0]?.nativeCompletion);
+        assert.isFalse(harness.events.some((event) => event.type === "turn.start_rejected"));
+      }
     }).pipe(
       Effect.scoped,
       Effect.provide(

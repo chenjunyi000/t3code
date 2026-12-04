@@ -153,6 +153,11 @@ export const layerExecutor: Layer.Layer<
                     runId,
                     attemptId: failure.attemptId,
                     rootNodeId: failure.rootNodeId,
+                    ...(failure.agentTeamGeneration === undefined
+                      ? {}
+                      : {
+                          agentTeamGeneration: failure.agentTeamGeneration,
+                        }),
                   });
                 }),
               ),
