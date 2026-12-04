@@ -120,7 +120,12 @@ export function ComposerCodexAccounts({
                   )}
                 </div>
                 {limits && limits.windows.length > 0 ? (
-                  <LimitWindows driver="codex" windows={limits.windows} now={now} compact />
+                  <LimitWindows
+                    driver={snapshot.driver}
+                    windows={limits.windows}
+                    now={now}
+                    compact
+                  />
                 ) : null}
                 {email && snapshot.auth.status === "authenticated" && limits?.resetCredits ? (
                   <ResetCredits
